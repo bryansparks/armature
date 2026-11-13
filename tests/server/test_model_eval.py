@@ -431,9 +431,21 @@ def test_the_judge_sees_every_finding_shuffled_with_no_run_or_setting_named(sqli
     found = _pair(sqlite_engine, world, experiment, control_found=((LOCK, "A.kt"), ("a nit", "C.kt")))
     model = FakeJudge(lambda item: item["claim"] != "a nit")
     monkeypatch.setattr(llm, "litellm_completion", model)
+    seeds = []
+
+    class Reversing:
+        def __init__(self, seed):
+            seeds.append(seed)
+
+        def shuffle(self, items):
+            items.reverse()
+
+    monkeypatch.setattr(judge, "random", SimpleNamespace(Random=Reversing))
     with sqlite_engine.connect() as conn:
         assert judge.judge_alias(conn, world.team)[0] == "review"
+        before = [(c.path, c.claim) for c in judge.unjudged(conn, experiment)[found["primary"]]]
     assert judge.judge_experiment(sqlite_engine, keyring, experiment, NOW) == 5
+    assert seeds == [found["primary"]]
     [call] = model.calls
     sent = json.dumps(call["messages"])
     with sqlite_engine.connect() as conn:
@@ -446,7 +458,8 @@ def test_the_judge_sees_every_finding_shuffled_with_no_run_or_setting_named(sqli
         stored = [c.claim for run in (found["primary"], found["variant"], found["control"])
                   for c in arm_matching.candidates_of(conn, run, "concurrency")]
     sent_claims = [i["claim"] for i in items]
-    assert sorted(sent_claims) == sorted(stored) and sent_claims != stored
+    assert sorted(sent_claims) == sorted(stored)
+    assert [(i["path"], i["claim"]) for i in items] == before[::-1] != before
     assert set(items[0]) <= {"id", "path", "line", "severity", "claim", "body", "suggestion"}
     with sqlite_engine.connect() as conn:
         rows = conn.execute(select(eval_judgments)).all()
