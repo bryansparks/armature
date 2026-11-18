@@ -246,7 +246,8 @@ class Ec2Provisioner:
             if spec.security_group_id:
                 nic["Groups"] = [spec.security_group_id]
             params["NetworkInterfaces"] = [nic]
-        if spec.instance_profile:
+        # A template names its profile by ARN, and EC2 refuses a name beside it.
+        if spec.instance_profile and not spec.launch_template_id:
             params["IamInstanceProfile"] = {"Name": spec.instance_profile}
         if market == "spot":
             params["InstanceMarketOptions"] = {"MarketType": "spot", "SpotOptions": {
@@ -340,8 +341,6 @@ class Ec2Provisioner:
             "MetadataOptions": dict(METADATA),
             "TagSpecifications": tag_specifications({**self.ownership, "Name": name}, spot=False),
         }
-        if instance_profile:
-            params["IamInstanceProfile"] = {"Name": instance_profile}
         try:
             return self._instance(self.ec2.run_instances(**params)["Instances"][0])
         except (ClientError, BotoCoreError) as exc:
