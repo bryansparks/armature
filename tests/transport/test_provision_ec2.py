@@ -47,6 +47,23 @@ def _spec(aws, env_id="11111111-2222-3333-4444-555555555555", **overrides):
     return LaunchSpec(**{**values, **overrides})
 
 
+def test_a_launch_template_brings_the_security_groups_so_the_request_names_no_network_interface(aws):
+    provisioner = _provisioner(aws)
+    subnet = aws["subnets"][0][1]
+    plain = provisioner._run_params(_spec(aws), "on-demand", subnet, "m6i.large", "t-1")
+    assert plain["NetworkInterfaces"] == [{"DeviceIndex": 0, "SubnetId": subnet, "AssociatePublicIpAddress": False,
+                                           "DeleteOnTermination": True, "Groups": [aws["group"]]}]
+    assert "SubnetId" not in plain and "SecurityGroupIds" not in plain
+    templated = provisioner._run_params(_spec(aws, launch_template_id="lt-0123"), "on-demand", subnet, "m6i.large",
+                                        "t-1")
+    assert "NetworkInterfaces" not in templated
+    assert templated["SubnetId"] == subnet and templated["SecurityGroupIds"] == [aws["group"]]
+    assert templated["LaunchTemplate"] == {"LaunchTemplateId": "lt-0123", "Version": "$Latest"}
+    bare = provisioner._run_params(_spec(aws, launch_template_id="lt-0123", security_group_id=None), "on-demand",
+                                   subnet, "m6i.large", "t-1")
+    assert "SecurityGroupIds" not in bare and "NetworkInterfaces" not in bare
+
+
 def _capacity(code="InsufficientInstanceCapacity"):
     return ClientError({"Error": {"Code": code, "Message": "no capacity"}}, "RunInstances")
 
@@ -287,6 +304,8 @@ def test_the_macos_host_instance_launches_with_explicit_type_tags_and_imdsv2(aws
     assert params["InstanceType"] == "mac2.metal" and params["MetadataOptions"]["HttpTokens"] == "required"
     assert params["MetadataOptions"]["HttpPutResponseHopLimit"] == 1
     assert params["Placement"] == {"HostId": host.host_id, "Tenancy": "host"}
+    assert "NetworkInterfaces" not in params and params["SubnetId"] == aws["subnets"][0][1]
+    assert params["SecurityGroupIds"] == [aws["group"]]
     assert set(_tagged(params)) == {"instance", "volume", "network-interface"}
     assert all(t["project"] == PROJECT and t["armature-install"] == INSTALL for t in _tagged(params).values())
     with pytest.raises(ProvisionError, match="Refusing"):
