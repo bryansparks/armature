@@ -938,7 +938,8 @@ def test_a_gh_cli_check_run_is_a_commit_status(app, run, vendor, gh_cli):
 
 @pytest.mark.parametrize("platform, team_key", [(None, False), ({"kind": "local"}, False),
                                                 ({"kind": "local", "same_user": "true"}, False),
-                                                ({"kind": "local", "same_user": True}, True)])
+                                                ({"kind": "local", "same_user": True}, True),
+                                                ({"kind": "remote", "label": "TAP Linux", "same_user": True}, False)])
 def test_a_gh_cli_token_never_goes_to_another_users_runner(app, sqlite_engine, keyring, clock, world, run, vendor,
                                                            gh_cli, platform, team_key):
     on_runner(app, sqlite_engine, keyring, clock, world, run, platform, team_key=team_key)

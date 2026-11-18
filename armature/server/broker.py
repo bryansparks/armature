@@ -26,6 +26,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from sqlalchemy import Connection, Engine, func, insert, select, update
 
+from armature.events import location
 from armature.events.sign import sign_engine
 from armature.packs import BUILTIN_DIR, Catalog
 from armature.packs import catalog as load_catalog
@@ -216,8 +217,9 @@ def _run_job(conn: Connection, run_id: str) -> tuple[Any, Any]:
     return run, job
 
 
-def _same_user_runner(conn: Connection, job: Any) -> bool:
-    """Whether the runner holding ``job`` said at hello that its agent sessions run as its own user.
+def _same_user_runner(conn: Connection, job: Any, local: bool = False) -> bool:
+    """Whether the runner holding ``job`` said at hello that its agent sessions run as its own user. With ``local``,
+    also that the runner runs its jobs on its own machine, as a remote one hands them to another host.
 
     Only a runner on an instance key counts, since only an admin mints one and a team lead could mint a team key.
     An environment's key has no team either, but enrollment mints it for any team's job, so it doesn't count.
@@ -228,7 +230,8 @@ def _same_user_runner(conn: Connection, job: Any) -> bool:
     platform = conn.execute(select(runner_rows.c.platform).join(
         runner_keys, runner_keys.c.id == runner_rows.c.runner_key_id).where(
         runner_rows.c.id == job.runner_id, runner_keys.c.team_id.is_(None), ~enrolled)).scalar()
-    return isinstance(platform, dict) and platform.get("same_user") is True
+    return isinstance(platform, dict) and platform.get("same_user") is True \
+        and (not local or platform.get("kind") == location.LOCAL)
 
 
 def _engine_signed(keyring: Keyring, run_id: str, body: dict[str, Any], now: datetime) -> None:
@@ -707,7 +710,7 @@ def git_credential(engine: Engine, keyring: Keyring, *, public_url: str, token: 
                 raise BrokerError(403, f"No push to {repo} was approved for this step.")
     if github_vendor.uses_gh_cli(ctx.config):
         with engine.connect() as conn:
-            if not _same_user_runner(conn, job):
+            if not _same_user_runner(conn, job, local=True):
                 raise BrokerError(403, "A gh CLI connection gives git credentials only to a runner on the server "
                                        "as its own OS user. Run this job there, or use a GitHub App connection.")
     try:
