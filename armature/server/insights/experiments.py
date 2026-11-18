@@ -255,7 +255,7 @@ def _can_run(conn: Connection, team_id: str, requires: list[str], now: datetime)
     if environments.taken(job, environments.takers(conn, now)):
         return True
     aws = environments.connection(conn)
-    return aws is not None and aws.state == "ok" and environments.arm_type(conn, requires) is not None
+    return aws is not None and aws.state == "ok" and environments.fitting_type(conn, requires) is not None
 
 
 def _primaries(conn: Connection, experiment: Any, now: datetime) -> list[Any]:

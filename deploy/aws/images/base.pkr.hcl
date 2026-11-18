@@ -83,6 +83,16 @@ variable "pip_constraints" {
   description = "Path to a pip constraints file with a hash for every dependency of the armature wheel. When set, the wheel installs with --require-hashes."
 }
 
+variable "required_tools" {
+  type        = string
+  default     = "git claude codex armature"
+  description = "The commands the image must have once installs finish. A type that runs no agent steps can drop claude and codex."
+  validation {
+    condition     = can(regex("^[a-z0-9-]+( [a-z0-9-]+)*$", var.required_tools))
+    error_message = "The required tools are command names separated by single spaces."
+  }
+}
+
 variable "instance_type" {
   type    = string
   default = "m7i.large"
@@ -204,7 +214,7 @@ build {
       "constraints=(); if [ -s /tmp/pip-constraints.txt ]; then constraints=(--constraints /tmp/pip-constraints.txt); fi",
       "bash /tmp/install.sh \"$${constraints[@]}\" /tmp/base-installs.json",
       "bash /tmp/install.sh \"$${constraints[@]}\" /tmp/type-installs.json",
-      "for t in git claude codex armature; do command -v \"$t\" >/dev/null || { echo \"$t is not installed\" >&2; exit 1; }; done",
+      "for t in ${var.required_tools}; do command -v \"$t\" >/dev/null || { echo \"$t is not installed\" >&2; exit 1; }; done",
       "rm -f /tmp/install.sh /tmp/base-installs.json /tmp/type-installs.json /tmp/pip-constraints.txt /tmp/armature-imds-block.service /root/.bash_history /home/*/.bash_history",
     ]
   }
