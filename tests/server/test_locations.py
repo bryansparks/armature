@@ -21,14 +21,14 @@ from armature.server.db.schema import (
 )
 from armature.server.locations import backfill
 
-M1 = {"kind": "local", "label": "M1 (local)", "chip": "Apple M1"}
+M1 = {"kind": "local", "label": "Armature", "chip": "Apple M1"}
 
 
 def test_a_location_is_rebuilt_from_known_fields_with_the_servers_label():
     assert location.parse({"kind": "local", "chip": "Apple M2 Max", "label": "spoofed", "extra": 1}) == {
-        "kind": "local", "label": "M2 Max (local)", "chip": "Apple M2 Max"}
-    assert location.parse({"kind": "local", "machine": "x86_64"})["label"] == "x86_64 (local)"
-    assert location.parse({"kind": "local"})["label"] == "Local"
+        "kind": "local", "label": "Armature", "chip": "Apple M2 Max"}
+    assert location.parse({"kind": "local", "machine": "x86_64"})["label"] == "Armature"
+    assert location.parse({"kind": "local"})["label"] == "Armature"
     assert location.parse({"kind": "aws-mac", "instance": "i-0\n1"}) == {"kind": "aws-mac", "label": "AWS macOS",
                                                                           "instance": "i-01"}
     for bad in (None, "aws-mac", {"kind": "gcp"}, {"label": "AWS Linux"}):
@@ -38,14 +38,14 @@ def test_a_location_is_rebuilt_from_known_fields_with_the_servers_label():
 def test_this_machine_never_names_its_host():
     assert "host" not in location.this_machine()
     assert location.parse({"kind": "local", "chip": "Apple M1", "host": "stephans-laptop"}) == {
-        "kind": "local", "label": "M1 (local)", "chip": "Apple M1"}
+        "kind": "local", "label": "Armature", "chip": "Apple M1"}
 
 
 def test_a_same_user_runner_says_so_in_its_label():
     assert location.parse({"kind": "local", "chip": "Apple M1", "same_user": True}, trusted=True) == {
-        "kind": "local", "label": "M1 (local, same user)", "chip": "Apple M1", "same_user": True}
+        "kind": "local", "label": "Armature (same user)", "chip": "Apple M1", "same_user": True}
     assert location.parse({"kind": "local", "chip": "Apple M1", "same_user": True}) == M1
-    assert location.parse({"kind": "local", "same_user": "yes"}, trusted=True) == {"kind": "local", "label": "Local"}
+    assert location.parse({"kind": "local", "same_user": "yes"}, trusted=True) == {"kind": "local", "label": "Armature"}
     assert location.parse({"kind": "aws-mac", "same_user": True}, trusted=True) == {"kind": "aws-mac",
                                                                                      "label": "AWS macOS"}
     assert location.this_machine(same_user=True)["same_user"] is True
@@ -138,7 +138,7 @@ def test_backfill_locates_runs_from_jobs_and_step_outputs_once(sqlite_engine):
     assert found[in_env] == {"kind": "aws-linux", "label": "AWS Linux", "instance": "i-0abc",
                              "environment_type": "android", "instance_type": "m6i.large"}
     assert found[on_runner] == M1 and found[stated] == M1
-    assert found[embedded] == found[rerun] == {"kind": "local", "label": "Local"}
+    assert found[embedded] == found[rerun] == {"kind": "local", "label": "Armature"}
     assert found[env_claimed] == {"kind": "unknown", "label": "Unknown"}
     assert found[ops_mac] == {"kind": "aws-mac", "label": "AWS macOS", "instance": "i-0mac"}
     assert found[ops_fan]["kind"] == "aws-linux"
@@ -165,7 +165,7 @@ def test_a_remote_location_keeps_its_own_label_and_same_user(monkeypatch):
     assert location.make(location.REMOTE, "x" * 500)["label"] == "x" * location.FIELD_MAX
     assert location.make(location.REMOTE, 7)["label"] == "Remote"
     assert location.make(location.AWS_LINUX, "Mine")["label"] == "AWS Linux"
-    assert location.make(location.LOCAL, "Mine", chip="Apple M1")["label"] == "M1 (local)"
+    assert location.make(location.LOCAL, "Mine", chip="Apple M1")["label"] == "Armature"
     monkeypatch.setenv(location.LOCATION_KIND_ENV, "remote")
     monkeypatch.setenv(location.LOCATION_LABEL_ENV, "Container Cloud " + "y" * 500)
     here = location.this_machine(same_user=True)

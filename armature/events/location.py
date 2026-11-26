@@ -43,10 +43,9 @@ def _line(value: Any) -> str | None:
     return "".join(ch for ch in value.strip() if ch.isprintable())[:FIELD_MAX] or None
 
 
-def local_label(chip: str | None, machine: str | None, same_user: bool = False) -> str:
-    name = chip.removeprefix("Apple ").strip() if chip and chip.startswith("Apple ") else (chip or machine)
-    where = "local, same user" if same_user else "local"
-    return f"{name} ({where})" if name else where.capitalize()
+def local_label(same_user: bool = False) -> str:
+    # A local run is the Armature host orchestrating, so naming its chip reads as if the work ran there.
+    return "Armature (same user)" if same_user else "Armature"
 
 
 def make(kind: str, label: Any = None, **fields: Any) -> dict[str, Any]:
@@ -54,7 +53,7 @@ def make(kind: str, label: Any = None, **fields: Any) -> dict[str, Any]:
     kept = {k: v for k in FIELDS if (v := _line(fields.get(k)))}
     same_user = kind in SAME_USER_KINDS and fields.get("same_user") is True
     if kind == LOCAL:
-        label = local_label(kept.get("chip"), kept.get("machine"), same_user)
+        label = local_label(same_user)
     elif kind == REMOTE:
         label = _line(label) or LABELS[REMOTE]
     else:
