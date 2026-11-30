@@ -28,6 +28,10 @@ export function clear(node) {
   return node;
 }
 
+export function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
 export function money(amountUsd, digits = 2) {
   if (amountUsd === null || amountUsd === undefined) return '—';
   const amount = Number(amountUsd);

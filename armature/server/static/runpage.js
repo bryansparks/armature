@@ -1,4 +1,5 @@
 // The run page's tabs, progress strip, and output text, kept free of the DOM so the node tests can drive them.
+import { stepKey } from './feed.js';
 
 export const OUTPUT_TAB = 'output';
 export const LOG_TAB = 'log';
@@ -49,6 +50,18 @@ export function progress(steps) {
   const parts = running.length ? [...running] : [top.length ? `${done} of ${top.length} steps done` : 'Starting'];
   if (failed) parts.push(`${failed} failed`);
   return { done, total: top.length, failed, running, text: parts.join(' · ') };
+}
+
+// "review/post failed: GitHub answered HTTP 500": the error, led by the failed steps with no failed step under them.
+export function failureText(run, steps) {
+  const failed = (steps || []).filter((step) => step.status === 'failed');
+  const keys = failed.map(stepKey);
+  const innermost = failed.filter((step) => !keys.some((other) => other.startsWith(`${stepKey(step)}/`)));
+  const error = String(run?.error || innermost.find((step) => step.error)?.error || '').trim();
+  const names = innermost.map(stepKey).join(', ');
+  if (!names) return error;
+  if (!error) return `${names} failed`;
+  return error.startsWith(names) ? error : `${names} failed: ${error}`;
 }
 
 // A stored output as readable text: strings as they are, anything else as indented JSON.

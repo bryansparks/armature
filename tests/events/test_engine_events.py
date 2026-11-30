@@ -86,6 +86,9 @@ async def test_run_emits_lifecycle_and_cost(reader, tmp_path):
     events = _flush_and_read(harness, reader)
     kinds = [(e["kind"], e["step_id"]) for e in events]
     assert kinds[0] == ("run_start", None)
+    assert events[0]["payload"]["graph"] == {"post_run": [], "steps": [
+        {"id": "build", "after": []}, {"id": "skipped", "after": ["build"]}, {"id": "flaky", "after": ["build"]},
+        {"id": "lead", "after": ["build"]}]}
     assert kinds[-1] == ("run_end", None)
     assert ("step_start", "build") in kinds and ("step_end", "build") in kinds
     assert ("step_skipped", "skipped") in kinds

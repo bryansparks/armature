@@ -10,8 +10,6 @@ import { verdictText } from './views/runs.js';
 const TONE_ICON = { ok: '✓', warn: '!', bad: '✕' };
 const FEW_FINDINGS = 3;
 
-const findingKey = (finding) => [finding.role, finding.path, finding.line, finding.claim || finding.title].join('|');
-
 const suggestionOf = (finding) => [finding.suggestion, finding.fix].find((value) => typeof value === 'string' && value.trim()) || '';
 
 // A finding with its badge in words, where it is, the claim, the explanation, and any suggested change.
@@ -31,6 +29,16 @@ export function findingCard(finding, { reason = null } = {}) {
     reason ? element('p', { class: 'finding-reason' }, element('span', { class: 'meta-label' }, 'Why dropped: '), reason) : null,
     body && body !== (finding.claim || finding.title) ? element('div', { class: 'finding-text' }, renderMarkdown(body)) : null,
     suggestion ? element('div', { class: 'finding-suggestion' }, element('div', { class: 'meta-label' }, 'Suggested change'), renderMarkdown(suggestion)) : null);
+}
+
+// What readable() made of a JSON value: its sentences, label and value list, findings as cards, or its text.
+export function readableView(shown) {
+  return element('div', { class: 'readable' },
+    shown.text === null ? element('p', { class: 'readable-line' }, shown.line) : null,
+    shown.lines.map((line) => element('p', {}, line)),
+    shown.fields.length ? element('dl', { class: 'fields' }, shown.fields.map((item) => element('div', {}, element('dt', {}, item.label), element('dd', {}, item.value)))) : null,
+    shown.findings?.length ? element('div', { class: 'finding-cards' }, shown.findings.map((finding) => findingCard(finding))) : null,
+    shown.text !== null ? element('pre', { class: 'output-text' }, shown.text) : null);
 }
 
 function group(title, findings, { open = true, dropped = false, heading }) {
@@ -68,11 +76,22 @@ const foundBy = (entry) => entry.count ?? entry.findings.length;
 export const startsOpen = (entry, people) => foundBy(entry) > 0 && people.reduce((sum, other) => sum + foundBy(other), 0) <= FEW_FINDINGS;
 
 // Draws once per change in what the run reported. ``level`` is the heading level of the verdict.
-export function resultView({ level = 2 } = {}) {
+// ``specialistsClosed`` folds the specialists under one disclosure that stays as the reader left it.
+export function resultView({ level = 2, specialistsClosed = false } = {}) {
   const node = element('div', { class: 'result', hidden: true });
   const heading = `h${level}`;
   const subheading = `h${Math.min(level + 1, 6)}`;
   let drawn = null;
+  let specialistsOpen = false;
+  const specialistsNode = (people, now) => {
+    const list = element('ul', { class: 'specialist-list', role: 'list' }, people.map((entry) => specialistRow(entry, now, startsOpen(entry, people))));
+    if (!specialistsClosed) return element('section', { class: 'specialists' }, element(subheading, {}, 'Specialists'), list);
+    const details = element('details', { class: 'specialists', open: specialistsOpen }, element('summary', {}, element(subheading, {}, `Specialists (${people.length})`)), list);
+    details.addEventListener('toggle', () => {
+      specialistsOpen = details.open;
+    });
+    return details;
+  };
   const draw = (activity, { now = Date.now() } = {}) => {
     const summary = decisionSummary(activity);
     const people = specialists(activity);
@@ -94,20 +113,21 @@ export function resultView({ level = 2 } = {}) {
         group('Fixed', groups.fixed, { open: false, heading: subheading }),
         group('Dropped', groups.dropped, { open: false, dropped: true, heading: subheading }),
         !groups.blocking.length && !groups.shouldFix.length && !groups.fixed.length && !groups.dropped.length ? element('p', { class: 'muted' }, 'Nothing to fix.') : null),
-      people.length ? element('section', { class: 'specialists' }, element(subheading, {}, 'Specialists'),
-        element('ul', { class: 'specialist-list', role: 'list' }, people.map((entry) => specialistRow(entry, now, startsOpen(entry, people))))) : null,
-      rawToggle(activity));
+      people.length ? specialistsNode(people, now) : null);
     return true;
   };
   return { node, draw };
 }
 
-function rawToggle(activity) {
-  const details = element('details', { class: 'raw-data' }, element('summary', {}, 'Raw data'));
+// The decision and findings as the run sent them, read when opened so a live run shows what it has so far.
+export function rawToggle(activity) {
+  const summary = element('summary', {}, 'Decision and findings');
+  const details = element('details', { class: 'raw-data' }, summary);
   details.addEventListener('toggle', () => {
-    if (details.open && details.childElementCount === 1) {
-      details.append(element('pre', { class: 'output-text' }, JSON.stringify({ decision: activity.decision, findings: activity.findings }, null, 2)));
-    }
+    if (!details.open) return;
+    details.replaceChildren(summary, activity.decision || activity.findings.length
+      ? element('pre', { class: 'output-text' }, JSON.stringify({ decision: activity.decision, findings: activity.findings }, null, 2))
+      : element('p', { class: 'muted' }, 'No decision or findings yet.'));
   });
   return details;
 }

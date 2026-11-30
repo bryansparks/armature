@@ -7,9 +7,10 @@ import { applyStepEvent, branchText, describe, earlierPage, elapsedSeconds, Feed
 import { every, subscribe } from '../live.js';
 import { renderMarkdown } from '../markdown.js';
 import { decisionSummary, externalLink, externalLinks, outcomeSentence, riskBadge } from '../outcome.js';
-import { findingCard, resultView } from '../result.js';
+import { findingCard, rawToggle, readableView, resultView } from '../result.js';
 import { hashFor } from '../router.js';
-import { activeTab, artifactForTab, byteSize, canCancel, canRerun, downloadType, LOG_TAB, orderArtifacts, OUTPUT_TAB, outputText, prettyJson, progress, rerunNote, rerunPending, runTabs, settledJob } from '../runpage.js';
+import { activeTab, artifactForTab, byteSize, canCancel, canRerun, downloadType, failureText, LOG_TAB, orderArtifacts, OUTPUT_TAB, prettyJson, progress, rerunNote, rerunPending, runTabs, settledJob } from '../runpage.js';
+import { runGraph, stepOutput } from '../rungraph.js';
 import { currentSession } from '../session.js';
 import { threadNote } from './chain.js';
 import { gateCard } from './gates.js';
@@ -29,6 +30,7 @@ const LIVE_STATES = { live: 'Live', reconnecting: 'Reconnecting…', polling: 'R
 const STEP_WORDS = { step_start: 'started', step_end: 'finished', step_failed: 'failed', step_skipped: 'skipped', retry: 'retrying' };
 
 const runPath = (runId) => `/api/runs/${encodeURIComponent(runId)}`;
+const graphPath = (runId) => `/api/runs/${encodeURIComponent(runId)}?graph=1`;
 const eventsPath = (runId, after, limit) => `/api/runs/${encodeURIComponent(runId)}/events?after=${after}&limit=${limit}`;
 const findingsPath = (runId, limit) => `/api/runs/${encodeURIComponent(runId)}/findings?limit=${limit}`;
 const beforePath = (runId, before, limit) => `/api/runs/${encodeURIComponent(runId)}/events?before=${before}&limit=${limit}`;
@@ -94,37 +96,44 @@ function itemNode(item, showCost) {
   return review ? element('div', { class: 'feed-item' }, line, reviewDisclosure(review)) : line;
 }
 
-function rosterNode(entry, now, reviews) {
-  const line = rosterLine(entry, now);
+function rosterNode(entry, now, reviews, ending) {
+  const line = rosterLine(entry, now, ending);
   const key = `${entry.step_key}\u0000${entry.role}`;
-  let review = null;
-  if (entry.review) {
-    review = element('details', { class: 'feed-review', 'data-key': key }, element('summary', {}, 'Review'));
-    if (reviews.open.has(key)) {
-      review.open = true;
-      review.append(reviews.body(key, entry.review));
-    }
-    review.addEventListener('toggle', () => {
-      if (review.open) reviews.open.add(key);
-      else reviews.open.delete(key);
-      if (review.open && review.childElementCount === 1) review.append(reviews.body(key, entry.review));
+  // The roster is rebuilt on every draw, so which of these are open lives in ``reviews.open``.
+  const disclosure = (name, id, body) => {
+    const details = element('details', { class: 'feed-review', 'data-key': id }, element('summary', {}, name));
+    const fill = () => {
+      if (details.open && details.childElementCount === 1) details.append(body());
+    };
+    details.open = reviews.open.has(id);
+    fill();
+    details.addEventListener('toggle', () => {
+      if (details.open) reviews.open.add(id);
+      else reviews.open.delete(id);
+      fill();
     });
-  }
+    return details;
+  };
+  const shown = line.readable;
+  const more = shown && (shown.lines.length || shown.fields.length || shown.findings?.length || shown.text !== null);
   return element('li', { class: `roster-row roster-${line.state}` },
     element('span', { class: 'roster-icon', 'aria-hidden': 'true' }, line.icon),
     element('span', { class: 'roster-role' }, entry.role),
     element('span', { class: 'roster-state' }, line.state === 'running' ? 'working' : line.label),
     line.detail ? element('span', { class: 'roster-detail' }, line.detail) : null,
-    review);
+    more ? disclosure('Result', `${key}\u0000result`, () => readableView(shown)) : null,
+    entry.review ? disclosure('Review', key, () => reviews.body(key, entry.review)) : null);
 }
 
-// Where the run is: its steps and who is working on each, then the result once the lead decides.
-// After the run ends with a decision, the result alone stands, since it says everything the roster did.
-function whereView() {
+// Where the run is: the result once the lead decides, the workflow's stages, then who is working on each.
+// After the run ends with a decision, the roster goes, since the result says everything it did.
+// Without the workflow's graph, the stages show as a track of the steps the run reported.
+function whereView({ graph, loadOutputs, outputDelay, signal }) {
   const node = element('section', { class: 'where', 'aria-label': 'Progress and result', hidden: true });
   const progressNode = element('div', { class: 'where-progress' });
-  const result = resultView({ level: 2 });
-  node.append(result.node, progressNode);
+  const result = resultView({ level: 2, specialistsClosed: true });
+  const stages = graph?.steps?.length ? runGraph({ graph, loadOutputs, outputDelay, signal }) : null;
+  append(node, [result.node, stages?.node, progressNode]);
   const cache = new Map();
   const reviews = {
     open: new Set(),
@@ -134,18 +143,21 @@ function whereView() {
     },
   };
   const openStages = new Map();
-  // A tick skips the redraw while focus is inside, so a keyboard user keeps their place.
-  const draw = (steps, activity, { tick = false, now = Date.now(), finished = false } = {}) => {
-    if (tick && node.contains(document.activeElement)) return;
+  // The graph updates in place. A tick skips rebuilding the roster while focus is inside, so a keyboard user keeps their place.
+  const draw = (steps, activity, { tick = false, now = Date.now(), ended = false, endedAt = null } = {}) => {
+    const ending = { ended, endedAt };
+    const all = stageTrack(steps, activity, now, ending);
+    stages?.draw(all, steps, ending);
+    if (tick && progressNode.contains(document.activeElement)) return;
     const decided = result.draw(activity, { now });
-    const track = decided && finished ? [] : stageTrack(steps, activity, now);
-    node.hidden = !track.length && !decided;
+    const track = decided && ended ? [] : all;
+    node.hidden = !stages && !track.length && !decided;
     progressNode.hidden = !track.length;
     if (!track.length) return;
     const lastWithRoles = [...track].reverse().find((stage) => stage.roles.length)?.key;
     const anyCurrent = track.some((stage) => stage.current && stage.roles.length);
     append(clear(progressNode), [
-      element('ol', { class: 'stage-track', 'aria-label': 'Steps' }, track.map((stage) => element('li', {
+      stages ? null : element('ol', { class: 'stage-track', 'aria-label': 'Steps' }, track.map((stage) => element('li', {
         class: `stage stage-${stage.state}${stage.current ? ' current' : ''}`, 'aria-current': stage.current ? 'step' : null, title: stage.error || null },
       element('span', { class: 'stage-icon', 'aria-hidden': 'true' }, stage.icon), ' ', element('span', { class: 'stage-name' }, stage.label),
       element('span', { class: 'visually-hidden' }, ` ${stage.state}`),
@@ -157,7 +169,7 @@ function whereView() {
           element('summary', {}, element('span', { class: 'stage-name' }, stage.label), ' ',
             element('span', { class: 'muted' }, [`${stage.done}/${stage.total} done`, stage.failed ? `${stage.failed} failed` : null,
               stage.findings ? `${stage.findings} ${stage.findings === 1 ? 'finding' : 'findings'}` : null].filter(Boolean).join(' · '))),
-          element('ul', { class: 'roster-list', role: 'list' }, stage.roles.map((entry) => rosterNode(entry, now, reviews)),
+          element('ul', { class: 'roster-list', role: 'list' }, stage.roles.map((entry) => rosterNode(entry, now, reviews, ending)),
             stage.waiting ? element('li', { class: 'roster-row roster-waiting' }, element('span', { class: 'roster-icon', 'aria-hidden': 'true' }, '…'),
               element('span', { class: 'roster-role' }, `${stage.waiting} more waiting`)) : null));
         details.addEventListener('toggle', () => openStages.set(stage.key, details.open));
@@ -231,13 +243,7 @@ function outputView(runId, signal, showCost) {
   const opened = new Set();
   let outputs = {};
   let steps = [];
-  const fill = (details, step, key) => {
-    const { text, truncated } = outputText(outputs[key]);
-    details.append(element('div', { class: 'output-body' },
-      step.error ? element('div', { class: 'banner bad', role: 'alert' }, String(step.error)) : null,
-      Object.hasOwn(outputs, key) ? [element('pre', { class: 'output-text' }, text), truncated ? element('p', { class: 'note' }, 'This output was cut short before it was stored.') : null]
-        : element('p', { class: 'muted' }, 'No output recorded.')));
-  };
+  const fill = (details, step, key) => details.append(stepOutput(step.error, outputs, key));
   const draw = () => {
     clear(list);
     const ordered = stepTree(steps);
@@ -290,7 +296,7 @@ export async function render(root, { args, signal }) {
   let artifactList;
   let display;
   try {
-    [detail, artifactList, display] = await Promise.all([api(runPath(runId)), api(artifactsPath(runId)).catch(() => ({ artifacts: [] })), loadDisplay()]);
+    [detail, artifactList, display] = await Promise.all([api(graphPath(runId)), api(artifactsPath(runId)).catch(() => ({ artifacts: [] })), loadDisplay()]);
   } catch (err) {
     root.append(pageHeader('Run'), errorBox(err));
     return;
@@ -316,7 +322,9 @@ export async function render(root, { args, signal }) {
   const linksSlot = element('nav', { class: 'run-links', 'aria-label': 'Links' });
   const sentenceText = element('p', { class: 'run-outcome', hidden: true });
   const progressText = element('p', { class: 'run-progress' });
-  const errorSlot = element('div', {});
+  const errorBanner = element('div', { class: 'banner bad', hidden: true });
+  const errorAlert = element('div', { class: 'visually-hidden', role: 'alert' });
+  const errorSlot = element('div', {}, errorBanner, errorAlert);
   const threadSlot = element('div', {});
   const actions = actionsBar(runId);
   let job = detail?.job || null;
@@ -398,22 +406,35 @@ export async function render(root, { args, signal }) {
   const heading = pageHeader('', chipSlot, locationSlot, run.dry_run ? element('span', { class: 'chip warn', title: 'Recorded outputs stood in for every step.' }, 'Dry run') : null, liveNote);
   heading.querySelector('h1').append(titleText);
   root.append(element('p', { class: 'crumb' }, link(hashFor('runs'), 'Runs'), thread ? [' / ', link(subjectHref(thread), thread)] : null), heading,
+    errorSlot, element('div', { class: 'wf-actions run-buttons' }, actions.buttons, rerunSlot), actions.result,
     sentenceText, linksSlot,
     element('div', { class: 'meta' },
       run.summary?.title ? labelled('Workflow', element('span', {}, workflowName)) : null,
       labelled('Started', element('span', { title: run.started_at || null }, when(run.started_at))),
       labelled('Took', durationText), extraMeta),
-    threadSlot, actions.node, cancelSlot, rerunSlot, gatesSlot, progressText, errorSlot);
-  const where = whereView();
+    threadSlot, cancelSlot, gatesSlot, progressText);
+  const placeWhere = (graph) => whereView({ graph, loadOutputs: () => api(outputsPath(runId)), outputDelay: REFRESH_MS, signal });
+  let where = placeWhere(detail?.graph);
+  let hasGraph = Boolean(detail?.graph?.steps?.length);
+  // A run's graph can arrive after the page opened, with its run_start event, so the page asks until it has one.
+  const takeGraph = (graph) => {
+    if (hasGraph || !graph?.steps?.length) return;
+    hasGraph = true;
+    const fresh = placeWhere(graph);
+    where.node.replaceWith(fresh.node);
+    where = fresh;
+    drawWhere();
+  };
   const activity = new RunActivity();
   let activityReady = false;
   let activityQueue = [];
   let whereFrame = 0;
+  const ending = () => ({ ended: TERMINAL.has(run.status), endedAt: run.finished_at || null });
   const drawWhere = () => {
     if (!whereFrame) {
       whereFrame = requestAnimationFrame(() => {
         whereFrame = 0;
-        where.draw(steps, activity, { finished: TERMINAL.has(run.status) });
+        where.draw(steps, activity, ending());
         drawSentence();
       });
     }
@@ -477,17 +498,27 @@ export async function render(root, { args, signal }) {
     }
     const isOpen = !TERMINAL.has(run.status);
     progressText.hidden = !isOpen;
+    liveNote.hidden = !isOpen;
     setText(durationText, duration(elapsedSeconds(run.started_at, run.finished_at || (isOpen ? null : run.started_at))));
     setText(costText, money(run.cost_usd, 4));
     setText(tokenText, `${tokens(run.input_tokens)} in · ${tokens(run.output_tokens)} out`);
     clear(extraMeta);
     if (run.rerun_of) extraMeta.append(link(hashFor('run', [run.rerun_of]), 'Rerun of an earlier run'));
     if (run.cancelled_by) extraMeta.append(` Canceled by ${run.cancelled_by}`);
-    const errorText = run.error ? oneLine(run.error, 600) : '';
-    if (errorSlot.textContent !== errorText) clear(errorSlot).append(errorText ? element('div', { class: 'banner bad', role: 'alert' }, errorText) : null);
+    drawError();
+  };
+  // The banner's text changes in place. Only a run turning failed while the page is open is announced, once.
+  let errorStatus = null;
+  const drawError = () => {
+    const errorText = oneLine(run.status === 'failed' ? failureText(run, steps) : run.error || '', 600);
+    setText(errorBanner, errorText);
+    errorBanner.hidden = !errorText;
+    if (run.status === 'failed' && errorStatus !== null && errorStatus !== 'failed') setText(errorAlert, errorText);
+    errorStatus = run.status;
   };
   const syncProgress = () => {
     setText(progressText, progress(steps).text);
+    drawError();
     drawWhere();
   };
   updateHeader();
@@ -501,11 +532,12 @@ export async function render(root, { args, signal }) {
     drawWhere();
   });
 
-  // Tabs
+  // Tabs, closed under Raw output unless a link asked for one of them.
   const baseHash = hashFor('run', [runId]);
   let tabRow = tabs(baseHash, runTabs(names), active, { label: 'Run sections' });
   const panel = tabRow.panel;
-  root.append(tabRow.tablist, panel, element('details', { class: 'card run-details' }, element('summary', {}, 'Run details'),
+  const rawOutput = element('details', { class: 'raw-output', open: Boolean(args[1]) }, element('summary', {}, 'Raw output'), tabRow.tablist, panel);
+  root.append(rawOutput, element('details', { class: 'card run-details' }, element('summary', {}, 'Run details'),
     element('div', { class: 'meta' },
       labelled('Project', projectText),
       labelled('Triggered by', element('span', {}, [run.triggered_by || '—', run.trigger_kind ? ` (${run.trigger_kind})` : ''].join(''))),
@@ -544,7 +576,7 @@ export async function render(root, { args, signal }) {
     panel.append(artifactTab.node);
     artifactTab.load();
   } else if (output) {
-    panel.append(output.node);
+    panel.append(output.node, rawToggle(activity));
     output.refresh(steps);
     if (!names.length) output.showFindings();
   } else {
@@ -566,6 +598,9 @@ export async function render(root, { args, signal }) {
   feedBox.addEventListener('scroll', () => {
     following = isAtBottom() && !model.detached;
     updateChrome();
+  });
+  rawOutput.addEventListener('toggle', () => {
+    if (rawOutput.open && following) toBottom();
   });
 
   const groupNode = (stepId) => element('section', { class: 'feed-group', 'data-step': stepId ?? '' }, element('h3', { class: 'feed-step' }, stepId || 'Run'));
@@ -661,7 +696,7 @@ export async function render(root, { args, signal }) {
   let announceTimer = 0;
   let pendingAnnouncements = [];
   const announce = (text) => {
-    if (active !== LOG_TAB) return;
+    if (!logOn) return;
     pendingAnnouncements.push(text);
     if (announceTimer) return;
     announceTimer = setTimeout(() => {
@@ -679,8 +714,9 @@ export async function render(root, { args, signal }) {
     refreshTimer = 0;
     lastRefresh = Date.now();
     try {
-      const fresh = await api(runPath(runId));
+      const fresh = await api(hasGraph ? runPath(runId) : graphPath(runId));
       if (signal?.aborted) return;
+      takeGraph(fresh?.graph);
       if (fresh?.run) run = { ...run, ...fresh.run };
       if (Array.isArray(fresh?.steps)) {
         const known = new Map(steps.map((step) => [stepKey(step), step]));
@@ -695,11 +731,12 @@ export async function render(root, { args, signal }) {
     if (!refreshTimer) refreshTimer = setTimeout(refresh, Math.max(0, REFRESH_MS - (Date.now() - lastRefresh)));
   };
 
-  // Only the log replays history. Every tab follows what happens after the page loads.
+  // Only the log replays history, and only once Raw output is open. Every tab follows what happens after the page loads.
   const isLog = active === LOG_TAB;
+  let logOn = isLog && rawOutput.open;
   const lastSeq = run.last_seq === undefined ? NaN : Number(run.last_seq);
   const hasBefore = Number.isFinite(lastSeq);
-  let sideSeq = !isLog && hasBefore ? lastSeq : 0;
+  let sideSeq = !logOn && hasBefore ? lastSeq : 0;
   const sideEffects = (events, { live }) => {
     let stepsChanged = false;
     for (const event of events) {
@@ -724,7 +761,7 @@ export async function render(root, { args, signal }) {
     if (stepsChanged) syncProgress();
   };
 
-  let phase = isLog ? 'loading' : 'live';
+  let phase = logOn ? 'loading' : 'live';
   let queue = [];
   let frame = 0;
   const flush = () => {
@@ -741,7 +778,7 @@ export async function render(root, { args, signal }) {
   const seenSeq = () => Math.max(sideSeq, streamSeq);
   const receive = (events) => {
     for (const event of events) streamSeq = Math.max(streamSeq, Number(event?.seq) || 0);
-    if (!isLog) {
+    if (!logOn) {
       sideEffects(events, { live: true });
       return;
     }
@@ -772,7 +809,7 @@ export async function render(root, { args, signal }) {
   const setLive = (state) => setText(liveNote, LIVE_STATES[state] || '');
   const ticker = setInterval(() => {
     updateHeader();
-    where.draw(steps, activity, { tick: true, finished: TERMINAL.has(run.status) });
+    where.draw(steps, activity, { tick: true, ...ending() });
   }, 1000);
   settleSoon = () => {
     if (settled) return;
@@ -857,14 +894,23 @@ export async function render(root, { args, signal }) {
     model.noteStart(page, events);
     finishLoad();
   };
-  if (isLog) {
+  const startLog = async (newest) => {
     try {
-      if (hasBefore) await loadNewest(newestBefore(lastSeq));
+      if (hasBefore) await loadNewest(newestBefore(newest));
       else await loadTail(0);
     } catch (err) {
       feedList.append(errorBox(err));
       phase = 'live';
     }
+  };
+  if (logOn) await startLog(lastSeq);
+  else if (isLog) {
+    rawOutput.addEventListener('toggle', () => {
+      if (!rawOutput.open || logOn) return;
+      logOn = true;
+      phase = 'loading';
+      startLog(seenSeq());
+    });
   }
   if (signal?.aborted) return;
   if (TERMINAL.has(run.status)) {

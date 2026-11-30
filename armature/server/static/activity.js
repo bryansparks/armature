@@ -2,13 +2,14 @@
 // Built only from step ids, a `role` on events, `finding` events, and a log line with a `verdict`.
 import { duration } from './dom.js';
 import { elapsedSeconds, eventStepKey, oneLine, stepKey, summarizeInput } from './feed.js';
+import { readableText } from './readable.js';
 
 export const ACTIVITY = new Set(['tool_call', 'tool_result', 'text', 'session_start', 'session_end', 'cost']);
 const BOUNDARY = new Set(['step_start', 'step_end']);
 const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'NotebookEdit']);
 const NOW_MAX = 120;
 const SEVERITY_ORDER = ['critical', 'blocking', 'high', 'medium', 'low', 'info'];
-export const ICONS = { done: '✓', running: '⟳', waiting: '…', failed: '✕', skipped: '–' };
+export const ICONS = { done: '✓', running: '⟳', waiting: '…', failed: '✕', skipped: '–', stopped: '■' };
 
 export const roleOf = (payload) => (typeof payload?.role === 'string' && payload.role.trim() ? payload.role.trim() : null);
 export const isBoundary = (kind) => BOUNDARY.has(kind);
@@ -96,12 +97,15 @@ export class RunActivity {
       this.decision = { verdict: payload.verdict, message: payload.message ? String(payload.message) : payload.verdict, role, step_key: key, ts: event.ts || null,
         findings: Number.isFinite(Number(payload.findings)) ? Number(payload.findings) : null, blocking: Number.isFinite(Number(payload.blocking)) ? Number(payload.blocking) : null };
     }
-    if (!role) return kind === 'log' && Boolean(payload.verdict);
+    const close = kind === 'step_end' ? 'finished' : kind === 'step_failed' ? 'failed' : null;
+    const closed = close !== null && (payload.branch === undefined || payload.branch === null)
+      && this.closeStep(key, close, event.ts || null, payload.reason ?? payload.error ?? null);
+    if (!role) return closed || (kind === 'log' && Boolean(payload.verdict));
     this.roleSteps.add(key);
     const id = `${key ?? ''}\u0000${role}`;
     let entry = this.roles.get(id);
     if (!entry) {
-      entry = { role, step_key: key, state: 'working', started_at: event.ts || null, finished_at: null, now: null, message: null, findings: null, review: null, error: null };
+      entry = { role, step_key: key, state: 'working', started_at: event.ts || null, finished_at: null, now: null, text: null, message: null, findings: null, review: null, error: null };
       this.roles.set(id, entry);
     }
     if (kind === 'log') {
@@ -119,11 +123,35 @@ export class RunActivity {
       if (message !== null) entry.message = message;
       return true;
     }
+    if (kind === 'session_start' && entry.state !== 'working') {
+      Object.assign(entry, { state: 'working', started_at: event.ts || entry.started_at, finished_at: null, error: null });
+    }
+    if (kind === 'session_end' && entry.state === 'working') {
+      const status = String(payload.status || '');
+      const failed = payload.is_error === true || status.startsWith('error');
+      if (failed || status === 'success') {
+        Object.assign(entry, { state: failed ? 'failed' : 'finished', finished_at: event.ts || null, now: null,
+          error: failed ? `Session ended (${status || 'error'})` : null });
+        return true;
+      }
+    }
     if (entry.state !== 'working') return false;
+    if (kind === 'text' && payload.text) entry.text = String(payload.text);
     const now = nowText(kind, payload);
     if (now === null || now === entry.now) return false;
     entry.now = now;
     return true;
+  }
+
+  // A step's end closes the roles still working in it, at that event.
+  closeStep(key, state, ts, error) {
+    let changed = false;
+    for (const entry of this.roles.values()) {
+      if (entry.step_key !== key || entry.state !== 'working') continue;
+      Object.assign(entry, { state, finished_at: ts, now: null, error: state === 'failed' && error !== null ? String(error) : null });
+      changed = true;
+    }
+    return changed;
   }
 
   // Roles of a step and of the steps nested under it, in the order they first appeared.
@@ -157,14 +185,24 @@ const STAGE_STATE = { succeeded: 'done', failed: 'failed', running: 'running', s
 
 export const stageLabel = (stepId) => String(stepId || '').replace(/[_-]+/g, ' ').trim() || 'step';
 
-export function rosterLine(entry, now = Date.now()) {
+// Once the run has ``ended``, a role still working stopped with it, at ``endedAt`` when known.
+// A role's last message, when it is JSON, reads as a summary: its result once it is done, never JSON text.
+export function rosterLine(entry, now = Date.now(), { ended = false, endedAt = null } = {}) {
   const seconds = elapsedSeconds(entry.started_at, entry.finished_at, now);
-  if (entry.state === 'failed') return { state: 'failed', icon: ICONS.failed, label: 'failed', detail: entry.error || entry.message || '' };
+  if (entry.state === 'failed') return { state: 'failed', icon: ICONS.failed, label: 'failed', detail: entry.error || entry.message || '', readable: null };
+  const readable = entry.text ? readableText(entry.text) : null;
+  // Text is coalesced per step across fan-out branches, so only a structured result is sure to be this role's own.
+  const result = readable?.line || '';
   if (entry.state === 'finished') {
     const found = entry.findings === null ? 'finished' : entry.findings === 0 ? 'no findings' : entry.findings === 1 ? '1 finding' : `${entry.findings} findings`;
-    return { state: 'done', icon: ICONS.done, label: found, detail: seconds ? duration(seconds) : '' };
+    return { state: 'done', icon: ICONS.done, label: found, detail: [seconds ? duration(seconds) : null, result].filter(Boolean).join(' · '), readable };
   }
-  return { state: 'running', icon: ICONS.running, label: 'working', detail: [seconds ? duration(seconds) : null, entry.now].filter(Boolean).join(' · ') };
+  if (ended) {
+    const stopped = elapsedSeconds(entry.started_at, endedAt, now);
+    return { state: 'stopped', icon: ICONS.stopped, label: 'stopped', detail: [stopped ? duration(stopped) : null, result].filter(Boolean).join(' · '), readable };
+  }
+  const doing = readable && entry.now === nowText('text', { text: entry.text }) ? readable.line : entry.now;
+  return { state: 'running', icon: ICONS.running, label: 'working', detail: [seconds ? duration(seconds) : null, doing].filter(Boolean).join(' · '), readable };
 }
 
 // One line for a single role at work: "Team lead is weighing 9 reviews (12 findings so far)".
@@ -178,7 +216,8 @@ function headline(roles, activity) {
 }
 
 // The run's top-level steps in order, each with its roles. ``steps`` comes from the run and its step events.
-export function stageTrack(steps, activity, now = Date.now()) {
+// Once the run has ``ended``, a step still running stopped with it.
+export function stageTrack(steps, activity, now = Date.now(), { ended = false, endedAt = null } = {}) {
   const top = (steps || []).filter((step) => !step.parent_step);
   return top.map((step) => {
     const key = stepKey(step);
@@ -186,13 +225,15 @@ export function stageTrack(steps, activity, now = Date.now()) {
     const total = Number(step.branch_total) || 0;
     const done = roles.filter((entry) => entry.state === 'finished').length;
     const failed = roles.filter((entry) => entry.state === 'failed').length;
-    const state = STAGE_STATE[step.status] || 'waiting';
+    const stopped = ended && STAGE_STATE[step.status] === 'running';
+    const state = stopped ? 'stopped' : STAGE_STATE[step.status] || 'waiting';
     return {
       key, step_id: step.step_id, label: stageLabel(step.step_id), state, icon: ICONS[state],
       current: state === 'running',
-      seconds: elapsedSeconds(step.started_at, step.finished_at, now),
+      seconds: elapsedSeconds(step.started_at, step.finished_at || (stopped ? endedAt : null), now),
       roles, done, failed,
-      waiting: roles.length && total > roles.length ? total - roles.length : 0,
+      branches_done: step.branches_done?.length || 0, branch_total: total,
+      waiting: roles.length && !ended && total > roles.length ? total - roles.length : 0,
       total: Math.max(total, roles.length),
       findings: roles.reduce((sum, entry) => sum + (entry.findings || 0), 0),
       headline: state === 'running' ? headline(roles, activity) : null,

@@ -506,6 +506,49 @@ section.adapter { border-top: 1px solid var(--rule); margin-top: 14px; padding-t
 .output-step.tone-bad { border-color: var(--bad); }
 .output-step.depth-1 { margin-left: 16px; } .output-step.depth-2 { margin-left: 32px; } .output-step.depth-3, .output-step.depth-4 { margin-left: 48px; }
 .output-body { padding: 0 10px 10px; }
+.run-buttons { margin: 0 0 12px; }
+.run-buttons .run-actions { margin: 0; }
+.run-buttons:not(:has(button, a, p)) { display: none; }
+.raw-output { margin: 0 0 14px; }
+.raw-output > summary { cursor: pointer; font-weight: 600; font-size: 16px; margin-bottom: 10px; }
+details.specialists > summary { cursor: pointer; }
+details.specialists > summary > :is(h2, h3, h4) { display: inline; }
+.stage-stopped, .roster-stopped .roster-icon, .roster-stopped .roster-state { color: var(--muted); }
+.readable { display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; }
+.readable p { margin: 0; }
+.readable-line { font-weight: 600; }
+
+/* Run page: the workflow's stages as a graph, and the selected stage's panel. */
+.graph-canvas { position: relative; }
+.graph-edges { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.graph-edges path { fill: none; stroke: var(--rule-strong); stroke-width: 1.5; }
+.graph-ranks { position: relative; display: flex; flex-direction: column; gap: 28px; }
+.graph-rank { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 14px; }
+.graph-node { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 9em; max-width: 18em; padding: 6px 12px; text-align: left; font-size: 13px; color: var(--ink); background: var(--surface); }
+.graph-head { display: flex; align-items: baseline; gap: 6px; }
+.graph-name { font-weight: 600; overflow-wrap: anywhere; }
+.graph-meta { display: flex; gap: 8px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.graph-after { display: none; font-size: 12px; color: var(--muted); }
+.graph-done { border-color: var(--ok); } .graph-done .graph-icon { color: var(--ok); }
+.graph-failed { color: var(--bad); background: var(--danger-bg); border-color: var(--bad); }
+.graph-running { color: var(--accent); background: var(--accent-wash); border-color: var(--accent); }
+.graph-waiting, .graph-skipped, .graph-stopped { color: var(--muted); }
+.graph-skipped { border-style: dashed; border-color: var(--rule-strong); }
+.graph-node[aria-pressed="true"] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.graph-node[aria-pressed="true"] .graph-name { text-decoration: underline; text-underline-offset: 2px; }
+.graph-panel { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); }
+.graph-panel h3 { margin: 0 0 8px; overflow-wrap: anywhere; }
+.graph-panel .banner { margin: 10px 0 0; }
+.graph-output { margin-top: 10px; }
+.graph-output .output-body { padding: 0; }
+@media (max-width: 760px) {
+  .graph-edges { display: none; }
+  .graph-ranks, .graph-rank { gap: 6px; }
+  .graph-rank { flex-direction: column; align-items: stretch; }
+  .graph-node { width: 100%; max-width: none; }
+  .graph-after { display: block; }
+  .graph-item > .graph-panel { margin-top: 6px; }
+}
 @media (max-width: 760px) {
   .artifact-actions { margin-left: 0; }
   .output-step.depth-1 { margin-left: 8px; } .output-step.depth-2 { margin-left: 16px; } .output-step.depth-3, .output-step.depth-4 { margin-left: 24px; }

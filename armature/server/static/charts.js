@@ -53,7 +53,7 @@ export function lineSegments(values, x, y) {
   return segments;
 }
 
-function svgNode(tag, attributes = {}, text = null) {
+export function svgNode(tag, attributes = {}, text = null) {
   const node = document.createElementNS(SVG, tag);
   for (const [name, value] of Object.entries(attributes)) if (value !== null && value !== undefined) node.setAttribute(name, String(value));
   if (text !== null) node.textContent = text;

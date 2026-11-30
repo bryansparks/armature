@@ -13,6 +13,7 @@ from typing import Any, Callable
 from armature.spec.models import AgentStep, HarnessSpec, Stage
 from armature.spec.loader import load_spec
 from armature.spec.calls import BundleCallResolver, CallResolver
+from armature.spec.describe import stage_graph
 from armature.spec.context import (
     MISSION_LAYER_NAME, WORK_UNIT_LAYER_NAME, EffectiveContextPolicy,
     ordered_layers, resolve_effective_policy,
@@ -1512,7 +1513,8 @@ class Harness:
         if not lifecycle and owned is None:
             return await self._run_guarded(inputs, force=force)
         if lifecycle:
-            self._emit("run_start", workflow=self._spec.name, spec_version=self._spec_version)
+            self._emit("run_start", workflow=self._spec.name, spec_version=self._spec_version,
+                       graph=stage_graph(self._spec.model_dump(mode="json", exclude_none=True)["stages"]))
         t0 = time.monotonic()
         status, error, paused = "failed", None, None
         try:

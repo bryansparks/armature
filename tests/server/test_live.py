@@ -1,5 +1,6 @@
 """Runner keys, registration, event ingest, the writer, and the live streams, on a real server."""
 import asyncio
+import json
 import os
 import stat
 import threading
@@ -27,11 +28,13 @@ from armature.server.db.schema import (
     runs,
     teams,
     tool_calls,
+    versions,
     workflows,
 )
 from armature.server.ingest import MAX_CANDIDATES, candidate_row, llm_call_row
 from armature.server.tools.review import finding_key
 from armature.server.writer import RunChange, _apply_run
+from armature.spec.describe import stage_graph
 from tests.server.app_support import Clock, add_membership, add_user
 from tests.server.live_support import (
     SSE,
@@ -641,6 +644,54 @@ def test_registration_stores_subject_and_trigger_ref(live, world):
         assert response.status_code == 400, extra
     assert http.post("/api/runner/runs", json={"workflow": "w", "subject": "MEMTEMDIS-886"},
                      headers=auth).status_code == 200
+
+
+def _graph_of(live, world, run_id):
+    return live.client(world["users"]["viewer"]).get(f"/api/runs/{run_id}", params={"graph": 1}).json()["graph"]
+
+
+def test_run_detail_has_the_graph_of_its_workflow_version(live, world, clock):
+    body = ("name: ship\nstages:\n  - id: build\n    tool_call: {name: make}\n    depends_on: []\n"
+            "  - id: verify\n    tool_call: {name: test}\n    depends_on: [build]\n"
+            "  - id: notes\n    post_run: true\n    tool_call: {name: log}\n    depends_on: []\n")
+    started = {"steps": [{"id": "host", "after": []}], "post_run": []}
+    http = live.client()
+    pinned, empty, unpinned = (register(http, world["key"]) for _ in range(3))
+    with live.engine.begin() as conn:
+        workflow_id = new_id()
+        conn.execute(insert(workflows).values(id=workflow_id, team_id=world["team"], name="ship",
+                                              current_version=2, created_at=clock(), updated_at=clock()))
+        for version, text in ((1, body), (2, "name: ship\nstages: []\n")):
+            conn.execute(insert(versions).values(id=new_id(), object_kind="workflow", object_id=workflow_id,
+                                                 version=version, body=text, created_at=clock()))
+        conn.execute(update(runs).where(runs.c.id == pinned["run_id"]).values(workflow_id=workflow_id, workflow_version=1))
+        conn.execute(update(runs).where(runs.c.id == empty["run_id"]).values(workflow_id=workflow_id, workflow_version=2))
+        conn.execute(update(runs).where(runs.c.id == unpinned["run_id"]).values(workflow_id=workflow_id))
+    for run in (pinned, empty):
+        post(http, run["token"], line("run_start", None, workflow="ship", graph=started))
+    assert _graph_of(live, world, pinned["run_id"]) == {
+        "steps": [{"id": "build", "after": []}, {"id": "verify", "after": ["build"]}], "post_run": [{"id": "notes", "after": []}]}
+    assert _graph_of(live, world, empty["run_id"]) == started
+    assert _graph_of(live, world, unpinned["run_id"]) is None
+    assert "graph" not in live.client(world["users"]["viewer"]).get(f"/api/runs/{pinned['run_id']}").json()
+
+
+def test_an_unpinned_run_takes_its_graph_from_run_start(live, world):
+    stages = [{"id": f"stage_{n}", "role": {"name": f"Reviewer {n}", "description": "Read the diff."},
+               "depends_on": [f"stage_{n - 1}"] if n else []} for n in range(3)]
+    graph = stage_graph([*stages, {"id": "analyst", "post_run": True, "tool_call": {"name": "log"}}])
+    http = live.client()
+    runs_made = [register(http, world["key"]) for _ in range(4)]
+    sent = [{"graph": graph}, {}, {"graph": {"steps": [{"after": []}, {"id": "a", "after": ["x", 3, None]}], "post_run": "notes"}},
+            {"graph": graph, "truncated": True}]
+    for run, extra in zip(runs_made, sent, strict=True):
+        post(http, run["token"], line("run_start", None, workflow="code-review", **extra))
+    live.flush()
+    assert _graph_of(live, world, runs_made[0]["run_id"]) == graph
+    assert "Read the diff" not in json.dumps(graph) and "Reviewer" not in json.dumps(graph)
+    assert _graph_of(live, world, runs_made[1]["run_id"]) is None
+    assert _graph_of(live, world, runs_made[2]["run_id"]) == {"steps": [{"id": "a", "after": ["x"]}], "post_run": []}
+    assert _graph_of(live, world, runs_made[3]["run_id"]) is None
 
 
 def test_summary_events_merge_into_the_run(live, world):

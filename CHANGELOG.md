@@ -10,6 +10,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Stage graph on the run page.** A run's page draws its workflow's stages
+  top to bottom, with dependency edges and each stage's live state, elapsed
+  time, and fan-out branches done. Selecting a stage opens a panel with its
+  status, timing, model, error, and output. The graph comes from
+  `GET /api/runs/{id}?graph=1`, which takes it from the run's pinned workflow
+  version first, then from its `run_start` event. The engine's `run_start`
+  event now carries a `graph` field with each stage's id and what it waits
+  for, so runs a host starts from its own spec file get a graph too. Runs with
+  neither keep the step track.
+- **Readable structured results.** On the run page, a role's or a stage's
+  output that is JSON reads as a summary (findings, a risk level and its
+  reasons, the lead's verdict, or labels and values) instead of JSON text.
+  The raw value stays under Raw output.
 - **Side-by-side replay reports.** A kimi-evaluate report (version 2) keeps
   each round's findings, so its HTML file and the new admin-only Insights
   Replays tab show Claude's and the replay's findings side by side, with
@@ -72,6 +85,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **The run page reads as finished once a run ends.** Roles and stages still
+  marked running in an ended run read "stopped", with their time capped at the
+  run's end, and the live connection note goes away. A failed run's error sits
+  under the title and names the step that failed. The artifact, Output, and
+  Log tabs sit in a closed Raw output section, which a link to a tab opens.
 - `eval/replay-start` selects rounds before it locks the experiment, parses
   each workflow version once, and has a 600-second timeout. A rerun queues
   again each replay that failed or was canceled, such as one a deploy
