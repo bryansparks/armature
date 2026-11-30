@@ -36,7 +36,7 @@ const { locationChip, locationText, runHeaders } = await import(new URL('views/r
 
 test('locationText shows the server label and Unknown without one', () => {
   assert.equal(locationText({ kind: 'aws-linux', label: 'AWS Linux' }), 'AWS Linux');
-  assert.equal(locationText({ kind: 'local', label: 'Armature' }), 'Armature');
+  assert.equal(locationText({ kind: 'local', label: 'Local' }), 'Local');
   for (const missing of [null, undefined, {}, { label: '' }, { label: 7 }]) assert.equal(locationText(missing), 'Unknown');
 });
 

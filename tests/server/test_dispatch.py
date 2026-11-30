@@ -161,7 +161,7 @@ def test_a_run_on_a_runner_outside_aws_is_located_by_the_platform_it_reported(sq
     second = _claim(client, key, silent).json()["job"]["run_id"]
     with sqlite_engine.connect() as conn:
         located = dict(conn.execute(select(runs.c.id, runs.c.location)).all())
-    assert located[first] == {"kind": "local", "label": "Armature", "chip": "Apple M1", "machine": "arm64"}
+    assert located[first] == {"kind": "local", "label": "Local", "chip": "Apple M1", "machine": "arm64"}
     assert located[second] == {"kind": "unknown", "label": "Unknown"} and _get(sqlite_engine, old).status == "running"
 
 

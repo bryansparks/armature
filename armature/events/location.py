@@ -44,8 +44,8 @@ def _line(value: Any) -> str | None:
 
 
 def local_label(same_user: bool = False) -> str:
-    # A local run is the Armature host orchestrating, so naming its chip reads as if the work ran there.
-    return "Armature (same user)" if same_user else "Armature"
+    # Naming the host chip reads as if the work ran on that exact machine.
+    return "Local (same user)" if same_user else "Local"
 
 
 def make(kind: str, label: Any = None, **fields: Any) -> dict[str, Any]:

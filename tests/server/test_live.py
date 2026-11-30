@@ -1066,7 +1066,7 @@ def test_ops_events_locate_a_running_run_and_a_stated_location_wins(live, world)
     def where():
         return viewer.get(f"/api/runs/{run['run_id']}").json()["run"]["location"]
 
-    assert where()["label"] == "Armature"
+    assert where()["label"] == "Local"
     post(http, run["token"], line("log", "validate", message="building fs-eng/android-tree#7 on aws-mac: ./gradlew"))
     assert where() == {"kind": "aws-mac", "label": "AWS macOS"}
     post(http, run["token"], line("step_end", "implement", output={"placement": {"where": "m1"}}),
