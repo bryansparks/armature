@@ -451,7 +451,7 @@ export async function render(root, { args, query, signal }) {
       element('p', {}, `${progress.count} of ${progress.total} done.`, teamPicker ? [' Team: ', teamPicker] : null), steps,
       card(heading, ...(await stepBody(active, snapshot, (createdTeam) => { if (typeof createdTeam === 'string') teamId = createdTeam; draw(); }, announce, signal)),
         element('div', { class: 'wf-actions' }, progress.done.has(active) || !next ? null : skip,
-          next ? element('a', { class: 'btn', href: hashFor('setup', [next.id]) }, `Next: ${next.label}`) : link(hashFor('gates'), 'Go to the inbox', { class: 'btn' })),
+          next ? element('a', { class: 'btn', href: hashFor('setup', [next.id]) }, `Next: ${next.label}`) : link(hashFor('runs'), 'Go to Runs', { class: 'btn' })),
         status));
     if (focusHeading || args[0]) requestAnimationFrame(() => heading.focus());
     focusHeading = true;

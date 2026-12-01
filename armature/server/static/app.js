@@ -13,7 +13,6 @@ const ICON_PATHS = {
   pulse: 'M1.5 8.5h3l2-5 3 9 2-4h3',
   bars: 'M3 13.5V9M8 13.5V3M13 13.5V6.5',
   hook: 'M8 1.5v7a3 3 0 1 1-3-3M8 1.5l2 2M8 1.5l-2 2',
-  inbox: 'M1.5 9.5l2-6.5h9l2 6.5v4h-13zM1.5 9.5h4l1 2h3l1-2h4',
   menu: 'M2 4h12M2 8h12M2 12h12',
   collapse: 'M10 3L5 8l5 5',
 };

@@ -85,10 +85,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-- **The dashboard opens on Waiting for you.** It's now the Inbox's first tab
-  and the landing page. The Overview no longer shows a setup banner, and the
-  setup checklist can no longer be hidden. The Setup tab under Settings shows
-  how many steps are done.
+- **The dashboard opens on Runs.** The Inbox section is gone, and Overview
+  and Waiting for you are now tabs under Activity. The Overview no longer
+  shows a setup banner, and the setup checklist can no longer be hidden.
+  The Setup tab under Settings shows how many steps are done.
 - **One runs table.** The Runs page lists finished runs, merged and closed
   pull requests included, in one History table under In progress, where it
   used to split them into Recent and Completed. Below 760 px each run reads
@@ -129,7 +129,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   runner's decisions on the same pull request.
 - Dashboard sessions now last 24 hours idle and 7 days in all, up from 30 minutes and 12 hours. `session_idle_hours` and `session_max_hours` in `server.yaml` set them, and the session cookie lasts as long as `session_max_hours`.
 - **Sidebar sections.** The web UI sidebar groups its pages into six
-  sections: Inbox, Activity, Workflows, Events, Library, and Settings. A
+  sections: Activity, Insights, Workflows, Events, Library, and Settings. A
   section with more than one page shows its pages as tabs at the top.
   Account now appears only in the top bar's account menu.
 
