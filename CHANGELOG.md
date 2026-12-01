@@ -85,6 +85,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **The dashboard opens on Waiting for you.** It's now the Inbox's first tab
+  and the landing page. The Overview no longer shows a setup banner, and the
+  setup checklist can no longer be hidden. The Setup tab under Settings shows
+  how many steps are done.
+- **One runs table.** The Runs page lists finished runs, merged and closed
+  pull requests included, in one History table under In progress, where it
+  used to split them into Recent and Completed. Below 760 px each run reads
+  as a card: its workflow and status first, then its trigger, where it ran,
+  its time, and its links.
+- **Workflow filter by parent.** `GET /api/workflows` gives each workflow's
+  `callees`, the workflows its current version runs through `call:` or a
+  `workflow/handoff` step. The Runs page lists only workflows no other one
+  runs, and choosing one also lists the runs of everything it runs, so a
+  handoff's runs show under its parent. Workflows of kind `other` sit under
+  an Other capsule.
+- **Readable run labels.** The Where column and a pull request's
+  Environment column read "Ran on", and the run page labels its location
+  the same way. Local runs stored as "Armature" or "Armature (same user)"
+  read "Local" or "Local (same user)", rebuilt from their kind when the API
+  reads them. Triggers read "PR merged", "Fix request", "Daily schedule",
+  "CI build", "PR discussion", "Handed off", "Port request", and "Manual", a
+  webhook named `github` reads "GitHub", and a webhook's event reads as
+  words, such as "Pull request". A run's links stay on one line.
 - **The run page reads as finished once a run ends.** Roles and stages still
   marked running in an ended run read "stopped", with their time capped at the
   run's end, and the live connection note goes away. A failed run's error sits

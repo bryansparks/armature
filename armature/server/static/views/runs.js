@@ -1,6 +1,6 @@
 import { outcomeText } from '../actions.js';
 import { api, listOf } from '../api.js';
-import { append, attempt, card, clear, confirmDialog, duration, element, empty, errorBox, link, loading, money, pageHeader, secondsBetween, statusText, statusTone, table, tableRow, when } from '../dom.js';
+import { append, attempt, card, clear, confirmDialog, duration, element, empty, errorBox, link, loading, money, pageHeader, secondsBetween, setText, statusText, statusTone, table, tableRow, when } from '../dom.js';
 import { loadDisplay, workflowColor, workflowLabel } from '../display.js';
 import { elapsedSeconds } from '../feed.js';
 import { every, subscribe } from '../live.js';
@@ -27,9 +27,13 @@ const ACTIVE_OR_WAITING = new Set(['queued', 'running', 'waiting']);
 const ENDED = new Set(['failed', 'canceled', 'lost']);
 const SETTLED = new Set(['succeeded', 'failed', 'canceled']);
 const PR_ENDS = { merged: { text: 'Merged', tone: 'ok' }, closed: { text: 'Closed', tone: 'unknown' } };
+// The server's MAX_WORKFLOW_FILTER.
+const MAX_WORKFLOWS = 50;
 
-export const runHeaders = (display) => [['Started', 'col-tight'], ['Run', 'col-title'], ['Workflow', 'col-tight'], 'Links',
-  ['Outcome', 'col-tight'], ['Where', 'col-tight'], 'Trigger', ['Time', 'num col-tight'], ...(display?.show_cost ? [['Cost', 'num col-tight']] : [])];
+export const runHeaders = (display) => [['Started', 'col-tight cell-started'], ['Run', 'col-title'], ['Workflow', 'col-tight cell-workflow'], ['Links', 'col-tight cell-links'],
+  ['Outcome', 'col-tight cell-outcome'], ['Ran on', 'col-tight cell-where'], ['Trigger', 'cell-trigger'], ['Time', 'num col-tight cell-time'],
+  ...(display?.show_cost ? [['Cost', 'num col-tight cell-cost']] : [])];
+
 
 export function shortWhen(timestamp, now = new Date()) {
   const date = new Date(timestamp || '');
@@ -76,18 +80,13 @@ export function chosenWorkflows(query) {
   return [...new Set(String(query.get('workflows') || '').split(',').map((name) => name.trim()).filter(Boolean))];
 }
 
-// section is 'recent' for finished runs on open work, 'done' for merged or closed pull requests, '' for every run.
-export function listParams(filter, before = '', section = 'recent') {
-  const paged = section === 'done' ? filter.completed : filter.all;
-  const params = new URLSearchParams({ limit: String(paged || before ? PAGE_SIZE : RECENT_ROWS) });
+export function listParams(filter, before = '', finished = true) {
+  const params = new URLSearchParams({ limit: String(filter.all || before ? PAGE_SIZE : RECENT_ROWS) });
   for (const key of ['team', 'project', 'status', 'subject', 'thread']) if (filter[key]) params.set(key, filter[key]);
-  if (filter.workflows?.length) params.set('workflows', filter.workflows.join(','));
+  if (filter.reach?.length) params.set('workflows', filter.reach.join(','));
   if (filter.hidden) params.set('include_hidden', '1');
   if (!filter.every) params.set('group', '1');
-  if (section) {
-    params.set('finished', '1');
-    params.set('pr', section === 'done' ? 'done' : 'not_done');
-  }
+  if (finished) params.set('finished', '1');
   if (before) params.set('before', before);
   return params;
 }
@@ -95,15 +94,14 @@ export function listParams(filter, before = '', section = 'recent') {
 // Null when the chosen status is never open, so nothing is in progress.
 export function openParams(filter) {
   if (filter.status && !ACTIVE_OR_WAITING.has(filter.status)) return null;
-  const params = listParams({ ...filter, every: true, status: filter.status || [...ACTIVE_OR_WAITING].join(',') }, '', '');
+  const params = listParams({ ...filter, every: true, status: filter.status || [...ACTIVE_OR_WAITING].join(',') }, '', false);
   params.set('limit', String(MAX_ROWS));
   return params;
 }
 
 export function hashParams(filter) {
   return { team: filter.team, project: filter.project, status: filter.status, subject: filter.subject, thread: filter.thread,
-    workflows: filter.workflows?.join(',') || '', hidden: filter.hidden ? '1' : '', every: filter.every ? '1' : '', all: filter.all ? '1' : '',
-    completed: filter.completed ? '1' : '' };
+    workflows: filter.workflows?.join(',') || '', hidden: filter.hidden ? '1' : '', every: filter.every ? '1' : '', all: filter.all ? '1' : '' };
 }
 
 export const threadOf = (run) => run.thread || run.subject || '';
@@ -133,9 +131,9 @@ export function matches(run, filter, display) {
   if (filter.status && run.status !== filter.status) return false;
   if (filter.subject && run.subject !== filter.subject) return false;
   if (filter.thread && threadOf(run) !== filter.thread) return false;
-  if (filter.hidden) return !filter.workflows?.length || filter.workflows.includes(run.workflow);
+  if (filter.hidden) return !filter.reach?.length || filter.reach.includes(run.workflow);
   if (display?.hidden_actors?.includes(run.triggered_by)) return false;
-  if (filter.workflows?.length) return filter.workflows.includes(run.workflow);
+  if (filter.reach?.length) return filter.reach.includes(run.workflow);
   return !isHidden(display, run.workflow);
 }
 
@@ -145,12 +143,38 @@ export function workflowOptions(display, names) {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-// "All" first, then each visible workflow. One chosen workflow presses its capsule, several press none.
-export function capsules(display, names, chosen) {
-  const shown = workflowOptions(display, names).filter((item) => !item.hidden);
-  const order = shown.map((item) => item.id);
-  return [{ id: '', name: 'All', color: null, pressed: !chosen.length },
-    ...shown.map((item) => ({ id: item.id, name: item.name, color: workflowColor(display, item.id, order), pressed: chosen.length === 1 && chosen[0] === item.id }))];
+// A definition no team or project resolves its name to runs nothing.
+const inEffect = (definitions) => definitions.filter((definition) => definition.effective_for?.length);
+
+// A workflow that any current version of another runs, by call: or by handoff, in any scope.
+export const childNames = (definitions) => new Set(inEffect(definitions).flatMap((definition) => (definition.callees || []).filter((name) => name !== definition.name)));
+
+// Workflows whose every definition is of kind other, such as probes and background jobs.
+export function otherNames(definitions) {
+  const kinds = new Map();
+  for (const { name, kind } of definitions) kinds.set(name, [...(kinds.get(name) || []), kind]);
+  return new Set([...kinds].filter(([, all]) => all.every((kind) => kind === 'other')).map(([name]) => name));
+}
+
+// The chosen workflows, then every workflow they run at any depth, so a handoff's runs list under its parent.
+export function withDescendants(names, definitions) {
+  const runs = new Map();
+  for (const { name, callees } of inEffect(definitions)) runs.set(name, [...(runs.get(name) || []), ...(callees || [])]);
+  const found = new Set(names);
+  for (const name of found) for (const callee of runs.get(name) || []) found.add(callee);
+  return [...found].slice(0, MAX_WORKFLOWS);
+}
+
+// "All" first, then each visible top-level or chosen workflow, kind other last. One chosen workflow presses its capsule, several press none.
+export function capsules(display, names, chosen, definitions = []) {
+  const children = childNames(definitions);
+  const other = otherNames(definitions);
+  const shown = workflowOptions(display, names).filter((item) => !item.hidden && (!children.has(item.id) || chosen.includes(item.id)));
+  const ordered = [...shown.filter((item) => !other.has(item.id)), ...shown.filter((item) => other.has(item.id))];
+  const order = ordered.map((item) => item.id);
+  return [{ id: '', name: 'All', color: null, pressed: !chosen.length, other: false },
+    ...ordered.map((item) => ({ id: item.id, name: item.name, color: workflowColor(display, item.id, order), pressed: chosen.length === 1 && chosen[0] === item.id,
+      other: other.has(item.id) }))];
 }
 
 export function triggerOf(run) {
@@ -209,10 +233,6 @@ function triggerCell(run) {
   const { label, detail: named } = triggerOf(run);
   const detail = named === run.subject || named === run.thread ? '' : named;
   return [element('span', { class: 'trigger-label' }, label), detail ? element('span', { class: 'muted trigger-detail' }, detail) : null];
-}
-
-function setText(node, text) {
-  if (node.textContent !== text) node.textContent = text;
 }
 
 // The thread's page when the run is in one, else the run's own.
@@ -283,26 +303,31 @@ export async function render(root, { query, signal }) {
     pickerToggle, picker, labelled('Show hidden', hiddenBox), labelled('Show every run', everyBox), element('button', { type: 'submit' }, 'Apply'),
     subject ? element('span', { class: 'muted' }, `Subject: ${subject} `, link(hashFor('runs'), 'Clear')) : null,
     thread ? element('span', { class: 'muted' }, `Thread: ${thread} `, link(hashFor('runs'), 'Clear')) : null);
-  const capsuleRow = element('div', { class: 'capsules', role: 'group', 'aria-label': 'Show one workflow' });
-  const completed = query.get('completed') === '1';
-  const all = !completed && (query.get('all') === '1' || Boolean(query.get('before')));
-  const openArea = element('div', {}, loading());
-  const body = element('div', {}, loading());
-  const doneArea = element('div', {}, loading());
-  root.append(capsuleRow, filters, element('h2', {}, 'In progress'), openArea, element('h2', {}, 'Recent'), body, element('h2', {}, 'Completed'), doneArea);
+  const capsuleRow = element('div', { class: 'capsules', role: 'group', 'aria-label': 'Workflows' });
+  const otherRow = element('div', { class: 'capsules', id: 'runs-other-workflows', role: 'group', 'aria-label': 'Other workflows', hidden: true });
+  const all = query.get('all') === '1' || Boolean(query.get('before'));
+  const openArea = element('div', { class: 'run-list' }, loading());
+  const body = element('div', { class: 'run-list' }, loading());
+  root.append(capsuleRow, otherRow, filters, element('h2', {}, 'In progress'), openArea, element('h2', {}, 'History'), body);
 
   const [teams, display, definitions] = await Promise.all([
     api('/api/teams').then((payload) => listOf(payload, 'teams')).catch(() => []),
     loadDisplay(),
     api('/api/workflows').then((payload) => listOf(payload, 'workflows')).catch(() => []),
   ]);
-  const filter = { team: '', project: '', status: statusSelect.value, subject, thread, workflows: chosenWorkflows(query), hidden: hiddenBox.checked, every: everyBox.checked, all, completed };
+  const filter = { team: '', project: '', status: statusSelect.value, subject, thread, hidden: hiddenBox.checked, every: everyBox.checked, all };
+  const pick = (workflows) => {
+    filter.workflows = workflows;
+    filter.reach = withDescendants(workflows, definitions);
+  };
+  pick(chosenWorkflows(query));
   let before = query.get('before') || '';
   const names = new Set(definitions.map((definition) => definition.name));
+  const children = childNames(definitions);
   const fillWorkflows = (more) => {
     for (const name of more) if (name) names.add(name);
     const selected = new Set([...workflowSelect.selectedOptions].map((option) => option.value).concat(filter.workflows));
-    append(clear(workflowSelect), workflowOptions(display, [...names, ...filter.workflows]).map((item) =>
+    append(clear(workflowSelect), workflowOptions(display, [...names, ...filter.workflows]).filter((item) => !children.has(item.id) || selected.has(item.id)).map((item) =>
       element('option', { value: item.id, selected: selected.has(item.id) }, item.hidden ? `${item.name} (hidden)` : item.name)));
     workflowSelect.size = Math.min(Math.max(workflowSelect.options.length, 1), 6);
   };
@@ -322,7 +347,7 @@ export async function render(root, { query, signal }) {
   filters.addEventListener('submit', (submitEvent) => {
     submitEvent.preventDefault();
     location.hash = hashFor('runs', [], hashParams({ team: teamSelect.value, project: projectSelect.value, status: statusSelect.value, subject, thread,
-      workflows: [...workflowSelect.selectedOptions].map((option) => option.value), hidden: hiddenBox.checked, every: everyBox.checked, all, completed }));
+      workflows: [...workflowSelect.selectedOptions].map((option) => option.value), hidden: hiddenBox.checked, every: everyBox.checked, all }));
   });
 
   const prs = new Map();
@@ -450,63 +475,52 @@ export async function render(root, { query, signal }) {
   let tableCard = card(runTable);
   let emptyCard = card(empty('No finished runs yet.'));
   let listToken = 0;
-  let doneToken = 0;
-  // Only the section the page is paging through takes the cursor.
-  const olderPage = (done) => Boolean(before) && (done ? filter.completed : filter.all);
-  // Shows one history section and returns its table, or null when it failed or a newer load replaced it.
-  const loadSection = async (area, done, token, latest) => {
-    const cursor = olderPage(done) ? before : '';
+  const olderPage = () => Boolean(before) && filter.all;
+  // The writer stores a run's end up to a second after the stream reports it, and a list fetched between drops its thread.
+  const ended = new Map();
+  const loadList = async () => {
+    const token = ++listToken;
+    const cursor = olderPage() ? before : '';
     let page;
     try {
-      page = await api(`/api/runs?${listParams(filter, cursor, done ? 'done' : 'recent')}`);
+      page = await api(`/api/runs?${listParams(filter, cursor)}`);
     } catch (err) {
-      if (token === latest()) clear(area).append(errorBox(err));
-      return null;
+      if (token === listToken) clear(body).append(errorBox(err));
+      return;
     }
-    if (token !== latest() || signal?.aborted) return null;
+    if (token !== listToken || signal?.aborted) return;
     const listed = listOf(page, 'runs');
     fillWorkflows(listed.map((run) => run.workflow));
     // A list fetched before the open runs can still hold a thread that is now in progress.
     const runs = filter.every ? listed : listed.filter((run) => !threadOpen(threadOf(run)));
     const isFiltered = [filter.team, filter.project, filter.status, filter.subject, filter.thread, filter.workflows.length, cursor].some(Boolean);
-    const shown = { runTable: table(headers, []) };
-    shown.emptyCard = card(empty(isFiltered ? 'No runs match these filters. Clear a filter to see more.'
-      : (done ? 'No merged or closed pull requests yet.' : 'No finished runs yet.')));
-    shown.tbody = shown.runTable.querySelector('tbody');
-    for (const run of runs) shown.tbody.append(rowFor(run));
-    shown.tableCard = card(shown.runTable);
-    const scrolledPast = window.scrollY > 0 && area.getBoundingClientRect().top < 0;
-    const height = area.getBoundingClientRect().height;
-    clear(area).append(runs.length ? shown.tableCard : shown.emptyCard);
-    if (!(done ? filter.completed : filter.all)) {
-      const seeAll = { ...hashParams(filter), all: done ? '' : '1', completed: done ? '1' : '' };
-      if (runs.length) area.append(element('p', { class: 'note' }, link(hashFor('runs', [], seeAll), done ? 'See all' : 'See all runs')));
+    runTable = table(headers, []);
+    tbody = runTable.querySelector('tbody');
+    for (const run of runs) tbody.append(rowFor(run));
+    tableCard = card(runTable);
+    emptyCard = card(empty(isFiltered ? 'No runs match these filters. Clear a filter to see more.' : 'No finished runs yet.'));
+    const scrolledPast = window.scrollY > 0 && body.getBoundingClientRect().top < 0;
+    const height = body.getBoundingClientRect().height;
+    clear(body).append(runs.length ? tableCard : emptyCard);
+    if (!filter.all) {
+      if (runs.length) body.append(element('p', { class: 'note' }, link(hashFor('runs', [], { ...hashParams(filter), all: '1' }), 'See all runs')));
     } else {
       const pager = element('nav', { class: 'pager', 'aria-label': 'Pages' });
       if (cursor) pager.append(link(hashFor('runs', [], hashParams(filter)), 'Newest'));
       if (page.next_before) pager.append(link(hashFor('runs', [], { ...hashParams(filter), before: page.next_before }), 'Older'));
-      if (pager.firstChild) area.append(pager);
+      if (pager.firstChild) body.append(pager);
     }
-    if (scrolledPast) window.scrollBy(0, area.getBoundingClientRect().height - height);
-    return shown;
-  };
-  // The writer stores a run's end up to a second after the stream reports it, and a list fetched between drops its thread.
-  const ended = new Map();
-  const loadList = async () => {
-    const shown = await loadSection(body, false, ++listToken, () => listToken);
-    if (!shown) return;
-    ({ runTable, tbody, tableCard, emptyCard } = shown);
+    if (scrolledPast) window.scrollBy(0, body.getBoundingClientRect().height - height);
     const now = Date.now();
     for (const [id, [at, run]] of [...ended].sort((left, right) => (isNewer(left[1][1], right[1][1]) ? 1 : -1))) {
       if (now - at > ENDED_HOLD_MS) ended.delete(id);
-      else if (!olderPage(false)) upsert(run);
+      else if (!olderPage()) upsert(run);
     }
   };
-  const loadDone = () => loadSection(doneArea, true, ++doneToken, () => doneToken);
-  const reloadHistory = () => Promise.all([olderPage(false) ? null : loadList(), olderPage(true) ? null : loadDone()]);
-  // Returns whether a row left, so the section can refill.
+  const reloadHistory = () => (olderPage() ? null : loadList());
+  // Returns whether a row left, so the table can refill.
   const dropThread = (key) => {
-    const rows = [body, doneArea].flatMap((area) => [...area.querySelectorAll('tr')]).filter((row) => row.dataset.thread === key);
+    const rows = [...body.querySelectorAll('tr')].filter((row) => row.dataset.thread === key);
     for (const row of rows) row.remove();
     return rows.length > 0;
   };
@@ -518,29 +532,41 @@ export async function render(root, { query, signal }) {
   signal?.addEventListener('abort', () => clearInterval(ticker));
   body.addEventListener('click', openRow);
   openArea.addEventListener('click', openRow);
-  doneArea.addEventListener('click', openRow);
 
   // Capsules filter in place, without reloading the page.
   const capsuleButtons = new Map();
+  let otherToggle = null;
   const choose = (workflows) => {
-    filter.workflows = workflows;
+    pick(workflows);
     before = '';
     history.replaceState(null, '', hashFor('runs', [], hashParams(filter)));
     syncPicker();
-    for (const item of capsules(display, [...names], filter.workflows)) capsuleButtons.get(item.id)?.setAttribute('aria-pressed', String(item.pressed));
+    const items = capsules(display, [...names], filter.workflows, definitions);
+    for (const item of items) capsuleButtons.get(item.id)?.setAttribute('aria-pressed', String(item.pressed));
+    otherToggle?.classList.toggle('holds-choice', items.some((item) => item.other && item.pressed));
     loadList();
     loadOpen();
-    loadDone();
   };
 
-  await Promise.all([loadList(), loadOpen(), loadDone()]);
-  const shownCapsules = capsules(display, [...names], filter.workflows);
+  await Promise.all([loadList(), loadOpen()]);
+  const shownCapsules = capsules(display, [...names], filter.workflows, definitions);
   for (const item of shownCapsules) {
     const button = element('button', { type: 'button', class: 'capsule', 'aria-pressed': String(item.pressed) },
       item.color ? element('span', { class: `swatch sw-${item.color}`, 'aria-hidden': 'true' }) : null, item.name);
     button.addEventListener('click', () => choose(item.id ? [item.id] : []));
     capsuleButtons.set(item.id, button);
-    capsuleRow.append(button);
+    (item.other ? otherRow : capsuleRow).append(button);
+  }
+  if (shownCapsules.some((item) => item.other)) {
+    const otherOpen = shownCapsules.some((item) => item.other && item.pressed);
+    otherToggle = element('button', { type: 'button', class: otherOpen ? 'capsule holds-choice' : 'capsule', 'aria-expanded': String(otherOpen), 'aria-controls': otherRow.id }, 'Other');
+    otherToggle.addEventListener('click', () => {
+      const open = otherToggle.getAttribute('aria-expanded') !== 'true';
+      otherToggle.setAttribute('aria-expanded', String(open));
+      otherRow.hidden = !open;
+    });
+    otherRow.hidden = !otherOpen;
+    capsuleRow.append(otherToggle);
   }
 
   const pending = new Map();
@@ -559,8 +585,8 @@ export async function render(root, { query, signal }) {
         else if (!filter.every && dropThread(key)) reload = true;
       }
       if (!ACTIVE_OR_WAITING.has(run.status)) ended.set(String(run.id), [Date.now(), run]);
-      if (!olderPage(false)) upsert(run);
-      // A merge run moves its pull request to Completed, even when this page's filters leave the run itself out.
+      if (!olderPage()) upsert(run);
+      // A merge run reads its pull request's row as Merged, even when this page's filters leave the run itself out.
       if (run.kind === 'merge') reload = true;
     }
     if (!reload) return;
@@ -572,7 +598,7 @@ export async function render(root, { query, signal }) {
   };
   const upsert = (run) => {
     const existing = tbody.querySelector(`tr[data-run-id="${CSS.escape(String(run.id))}"]`);
-    if (ACTIVE_OR_WAITING.has(run.status) || run.kind === 'merge' || prEnd(prFor(run)) || (!filter.every && threadOpen(threadOf(run)))) {
+    if (ACTIVE_OR_WAITING.has(run.status) || (!filter.every && threadOpen(threadOf(run)))) {
       if (existing) {
         existing.remove();
         counted.delete(String(run.id));
@@ -602,7 +628,7 @@ export async function render(root, { query, signal }) {
       counted.add(id);
       replaced.remove();
     } else if (grouped) {
-      const params = listParams({ ...filter, thread: key }, '', 'recent');
+      const params = listParams({ ...filter, thread: key });
       params.set('limit', '1');
       api(`/api/runs?${params}`).then((page) => {
         const latest = listOf(page, 'runs')[0];

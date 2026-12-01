@@ -558,9 +558,9 @@ details.specialists > summary > :is(h2, h3, h4) { display: inline; }
 /* Runs page: workflow capsules, the Live block, and a run's log tail. */
 .capsules { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 0; }
 .capsule { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 3px 12px; font-size: 13px; background: var(--surface); color: var(--ink-2); }
-.capsule[aria-pressed="true"] { background: var(--accent-wash); border-color: var(--accent); color: var(--ink); font-weight: 600; }
+.capsule[aria-pressed="true"], .capsule.holds-choice { background: var(--accent-wash); border-color: var(--accent); color: var(--ink); font-weight: 600; }
 .capsule .swatch, .running-name .swatch, .tail-title .swatch { width: 8px; height: 8px; border-radius: 999px; margin-right: 0; }
-.picker-toggle[aria-expanded="true"] { border-color: var(--accent); }
+.picker-toggle[aria-expanded="true"], .capsule[aria-expanded="true"] { border-color: var(--accent); }
 .trigger-detail { font-size: 12.5px; }
 td .trigger-label, td .trigger-detail { display: block; }
 th.col-tight, td.col-tight { white-space: nowrap; }
@@ -584,12 +584,29 @@ th.col-title, td.col-title { width: 100%; min-width: 16em; }
 @media (max-width: 760px) {
   .capsules { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
   .capsule { flex: 0 0 auto; white-space: nowrap; }
+  .run-list .card { background: transparent; border: 0; padding: 0; }
+  .run-list table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; margin-bottom: 10px; padding: 12px 14px; border: 1px solid var(--rule); border-radius: 12px; background: var(--surface); }
+  .run-list table tr:last-child { border-bottom: 1px solid var(--rule); }
+  .run-list table td { grid-column: 1 / -1; }
+  .run-list table td.cell-workflow, .run-list table td.cell-outcome, .run-list table td.col-title { display: block; min-width: 0; }
+  .run-list table td.cell-workflow::before, .run-list table td.cell-outcome::before, .run-list table td.col-title::before { content: none; }
+  .run-list table td.cell-workflow { grid-column: 1; grid-row: 1; font-weight: 600; white-space: normal; }
+  .run-list table td.cell-outcome { grid-column: 2; grid-row: 1; text-align: right; }
+  .run-list table td.col-title { grid-row: 2; padding-bottom: 6px; }
+  .run-list table td.cell-trigger { order: 1; }
+  .run-list table td.cell-trigger .trigger-detail { grid-column: 2; }
+  .run-list table td.cell-where { order: 2; }
+  .run-list table td.cell-started { order: 3; }
+  .run-list table td.cell-time { order: 4; }
+  .run-list table td.cell-links { order: 5; }
+  .run-list table td.cell-cost { order: 6; }
 }
 
 /* Run and thread pages: links out, the result as people read it, and earlier runs. */
 .run-links .out-link::after, .row-links .out-link::after { content: " \2197"; color: var(--muted); }
 .run-links { margin: 0 0 10px; font-size: 14.5px; font-weight: 600; }
 .row-links { display: flex; flex-wrap: wrap; gap: 0 10px; }
+@media (min-width: 761px) { .run-list .row-links { flex-wrap: nowrap; } }
 .result { display: flex; flex-direction: column; gap: 12px; }
 .decision-group { margin-top: 10px; }
 .group-title { margin: 0 0 6px; font-size: 14px; font-weight: 600; }

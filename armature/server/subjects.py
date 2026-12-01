@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import Connection, String, and_, cast, func, or_, select, tuple_
 
+from armature.events import location
 from armature.server import actions, display, rbac
 from armature.server.config import ActionConfig
 from armature.server.db.schema import (
@@ -238,7 +239,7 @@ def summarize(subject: str, ordered: list[Any], hidden: set[str], show_cost: boo
         "repo": repo,
         "team_id": ordered[-1].team_id if ordered else None,
         "author": author,
-        "location": ordered[-1].location if ordered else None,
+        "location": location.stored(ordered[-1].location) if ordered else None,
     }
 
 

@@ -167,10 +167,9 @@ const { render } = await import(new URL('views/runs.js', STATIC));
 const run = (id, status, extra = {}) => ({ id, status, thread: 'MEM-1', subject: 'MEM-1', workflow: 'pr-fix', started_at: `2026-11-20T10:${String(id).padStart(2, '0')}:00Z`, ...extra });
 
 const threadKey = (listed) => listed.thread || listed.subject;
-const ended = (listed) => ['merged', 'closed'].includes(listed.pr?.state);
 
-// Renders the page with answers that filter like the server: history leaves out threads with a live run and splits on
-// the pull request's state. live defaults to the open runs, and differs when a test needs the open-runs answer stale.
+// Renders the page with answers that filter like the server: history leaves out threads with a live run. live defaults
+// to the open runs, and differs when a test needs the open-runs answer stale.
 async function mount(t, open, history, { failing = { open: false }, live = open, display = {} } = {}) {
   const asked = [];
   globalThis.fetch = async (path) => {
@@ -178,7 +177,7 @@ async function mount(t, open, history, { failing = { open: false }, live = open,
     const query = new URLSearchParams(path.split('?')[1] || '');
     if (path.startsWith('/api/runs') && query.get('status') && failing.open) return { status: 500, json: async () => ({ error: 'boom' }) };
     const listed = () => history.filter((item) => !live.some((other) => threadKey(other) === threadKey(item))
-      && ended(item) === (query.get('pr') === 'done') && (!query.get('thread') || threadKey(item) === query.get('thread')));
+      && (!query.get('thread') || threadKey(item) === query.get('thread')));
     let payload = {};
     if (path.startsWith('/api/runs')) payload = { runs: query.get('status') ? open : listed(), next_before: null };
     if (path.startsWith('/api/display')) payload = { display };
@@ -224,38 +223,36 @@ const streamed = (listed) => Object.fromEntries(['id', 'team_id', 'project_id', 
   'finished_at', 'cost_usd', 'subject', 'title', 'verdict', 'links', 'thread', 'outcome', 'risk', 'trigger', 'location', 'host_cancel']
   .map((key) => [key, listed[key] ?? null]));
 
-test('a thread with a live run lists only in progress, and moves to Recent once the run ends', async (t) => {
+test('a thread with a live run lists only in progress, and moves to History once the run ends', async (t) => {
   const open = [fix];
   const { section, rows, outcome, send } = await mount(t, open, [review]);
   assert.deepEqual(ids(rows('In progress')), ['1']);
-  assert.deepEqual(rows('Recent'), []);
-  assert.deepEqual(rows('Completed'), []);
+  assert.deepEqual(rows('History'), []);
 
   open.splice(0);
   await send({ ...fix, status: 'succeeded', finished_at: '2026-11-20T10:05:00Z' });
 
   assert.deepEqual(rows('In progress'), []);
   assert.equal(section('In progress').textContent, 'Nothing is in progress.');
-  assert.deepEqual(rows('Recent').map((row) => [row.dataset.runId, outcome(row)]), [['2', 'Approved']]);
-  assert.deepEqual(rows('Completed'), []);
+  assert.deepEqual(rows('History').map((row) => [row.dataset.runId, outcome(row)]), [['2', 'Approved']]);
 });
 
-test('a run that starts takes its thread out of Recent and never lists there itself', async (t) => {
+test('a run that starts takes its thread out of History and never lists there itself', async (t) => {
   const open = [];
   const { rows, send } = await mount(t, open, [review]);
-  assert.deepEqual(ids(rows('Recent')), ['2']);
+  assert.deepEqual(ids(rows('History')), ['2']);
 
   const started = run(3, 'running');
   open.push(started);
   const sent = send(started);
-  assert.deepEqual(rows('Recent'), []);
+  assert.deepEqual(rows('History'), []);
   await sent;
   assert.deepEqual(ids(rows('In progress')), ['3']);
-  assert.deepEqual(rows('Recent'), []);
+  assert.deepEqual(rows('History'), []);
 
   const other = send(run(4, 'queued', { thread: 'MEM-4', subject: 'MEM-4' }));
   assert.deepEqual(ids(rows('In progress')), ['4', '3']);
-  assert.deepEqual(rows('Recent'), []);
+  assert.deepEqual(rows('History'), []);
   await other;
 });
 
@@ -263,79 +260,74 @@ test('a fetch that still lists a run the stream reported ended neither brings it
   const { asked, rows, outcome, send, reconnect } = await mount(t, [fix], [review]);
   await send({ ...fix, status: 'succeeded', finished_at: '2026-11-20T10:05:00Z' });
   assert.deepEqual(rows('In progress'), []);
-  assert.deepEqual(rows('Recent').map((row) => [row.dataset.runId, outcome(row)]), [['1', 'Done']]);
+  assert.deepEqual(rows('History').map((row) => [row.dataset.runId, outcome(row)]), [['1', 'Done']]);
 
   const openFetches = asked.filter((path) => path.includes('status=')).length;
   await reconnect();
   assert.equal(asked.filter((path) => path.includes('status=')).length, openFetches + 1);
   assert.deepEqual(rows('In progress'), []);
-  assert.deepEqual(rows('Recent').map((row) => [row.dataset.runId, outcome(row)]), [['1', 'Done']]);
+  assert.deepEqual(rows('History').map((row) => [row.dataset.runId, outcome(row)]), [['1', 'Done']]);
 });
 
 test('a history fetch that still lists a thread now in progress leaves it to In progress', async (t) => {
   const { rows, reconnect } = await mount(t, [fix], [review], { live: [] });
   assert.deepEqual(ids(rows('In progress')), ['1']);
-  assert.deepEqual(rows('Recent'), []);
+  assert.deepEqual(rows('History'), []);
   await reconnect();
   assert.deepEqual(ids(rows('In progress')), ['1']);
-  assert.deepEqual(rows('Recent'), []);
+  assert.deepEqual(rows('History'), []);
 });
 
-test('a merged pull request lists in Completed as Merged and a closed one as Closed', async (t) => {
-  const merged = run(5, 'succeeded', { thread: null, subject: 'acme/app#5', workflow: 'code-review', pr: { verdict: 'approve', merged: true, state: 'merged' } });
-  const closed = run(6, 'succeeded', { thread: null, subject: 'acme/app#6', workflow: 'code-review', pr: { verdict: 'Approved (incremental)', merged: false, state: 'closed' } });
-  const { rows, outcome, section } = await mount(t, [], [review, closed, merged]);
-  assert.deepEqual(ids(rows('Recent')), ['2']);
-  assert.deepEqual(rows('Completed').map((row) => [row.dataset.runId, outcome(row)]), [['6', 'Closed'], ['5', 'Merged']]);
-  assert.match(section('Completed').querySelector('p').textContent, /See all/);
+test('a finished run on a merged pull request stays in History as Merged', async (t) => {
+  const pull = run(7, 'succeeded', { thread: null, subject: 'acme/app#7', workflow: 'code-review', pr: { verdict: 'approve', merged: true, state: 'merged' } });
+  const { rows, outcome, send } = await mount(t, [], [pull]);
+  await send(streamed({ ...pull, id: 9, started_at: '2026-11-20T10:09:00Z' }));
+  assert.deepEqual(rows('History').map((row) => [row.dataset.runId, outcome(row)]), [['9', 'Merged']]);
 });
 
-test('a merge run moves its pull request from Recent to Completed even when the merge workflow is hidden', async (t) => {
+test('a merge run reads its pull request as Merged in History even when the merge workflow is hidden', async (t) => {
   const pull = run(7, 'succeeded', { thread: null, subject: 'acme/app#7', workflow: 'code-review', pr: { verdict: 'approve', merged: false, state: 'open' } });
   const history = [pull];
   const display = { workflow_labels: { 'pr-merged': { label: 'Merged', hidden: true } } };
   const { asked, rows, outcome, send } = await mount(t, [], history, { display });
-  assert.deepEqual(ids(rows('Recent')), ['7']);
+  assert.deepEqual(rows('History').map((row) => [row.dataset.runId, outcome(row)]), [['7', 'Approved']]);
 
-  const listFetches = asked.filter((path) => path.includes('pr=')).length;
+  const listFetches = asked.filter((path) => path.includes('finished=')).length;
   const merge = streamed(run(8, 'succeeded', { thread: null, subject: 'acme/app#7', workflow: 'pr-merged', kind: 'merge' }));
   history[0] = { ...pull, pr: { ...pull.pr, merged: true, state: 'merged' } };
   await send(merge);
 
-  assert.equal(asked.filter((path) => path.includes('pr=')).length, listFetches + 2);
-  assert.deepEqual(rows('Recent'), []);
-  assert.deepEqual(rows('Completed').map((row) => [row.dataset.runId, outcome(row)]), [['7', 'Merged']]);
+  assert.equal(asked.filter((path) => path.includes('finished=')).length, listFetches + 1);
+  assert.deepEqual(rows('History').map((row) => [row.dataset.runId, outcome(row)]), [['7', 'Merged']]);
 });
 
-test('a merge run that ends before the server stores it lists its pull request in Completed on the late reload', async (t) => {
+test('a merge run that ends before the server stores it reads Merged on the late reload', async (t) => {
   const pull = run(7, 'succeeded', { thread: null, subject: 'acme/app#7', workflow: 'code-review', pr: { verdict: 'approve', merged: false, state: 'open' } });
   const history = [pull];
   const live = [];
   const { asked, rows, outcome, send } = await mount(t, [], history, { live });
-  assert.deepEqual(ids(rows('Recent')), ['7']);
+  assert.deepEqual(ids(rows('History')), ['7']);
 
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const merge = run(8, 'running', { thread: null, subject: 'acme/app#7', workflow: 'pr-merged', kind: 'merge' });
   live.push(merge);
   history[0] = { ...pull, pr: { ...pull.pr, merged: true, state: 'merged' } };
   await send(streamed({ ...merge, status: 'succeeded', finished_at: '2026-11-20T10:09:00Z' }));
-  assert.deepEqual(rows('Recent'), []);
-  assert.deepEqual(rows('Completed'), []);
   await send(streamed({ ...merge, status: 'succeeded', finished_at: '2026-11-20T10:09:00Z', outcome: 'merged' }));
+  assert.deepEqual(rows('History').map((row) => [row.dataset.runId, outcome(row)]), [['8', 'Approved']]);
 
   live.splice(0);
-  const listFetches = asked.filter((path) => path.includes('pr=')).length;
+  const listFetches = asked.filter((path) => path.includes('finished=')).length;
   t.mock.timers.tick(1500);
   await settle();
-  assert.equal(asked.filter((path) => path.includes('pr=')).length, listFetches + 2);
-  assert.deepEqual(rows('Recent'), []);
-  assert.deepEqual(rows('Completed').map((row) => [row.dataset.runId, outcome(row)]), [['7', 'Merged']]);
+  assert.equal(asked.filter((path) => path.includes('finished=')).length, listFetches + 1);
+  assert.deepEqual(rows('History').map((row) => [row.dataset.runId, outcome(row)]), [['8', 'Merged']]);
 });
 
-test('a full recent list takes a newer run but never pushes a listed row out for an older one', async (t) => {
+test('a full history list takes a newer run but never pushes a listed row out for an older one', async (t) => {
   const listed = Array.from({ length: 10 }, (_, index) => run(20 - index, 'succeeded', { thread: `T${20 - index}`, subject: `T${20 - index}` }));
   const { rows, send } = await mount(t, [], listed);
-  const recent = () => ids(rows('Recent'));
+  const recent = () => ids(rows('History'));
   const shown = recent();
   assert.equal(shown.length, 10);
 
@@ -351,7 +343,7 @@ test('a failed open-runs load shows its error until a later load succeeds', asyn
   const open = [fix];
   const { section, rows, send, reconnect } = await mount(t, open, [review], { failing });
   assert.equal(section('In progress').querySelectorAll('div.error-box').length, 1);
-  assert.deepEqual(rows('Recent'), []);
+  assert.deepEqual(rows('History'), []);
 
   const started = run(3, 'running', { thread: 'MEM-3', subject: 'MEM-3' });
   open.unshift(started);
@@ -362,5 +354,5 @@ test('a failed open-runs load shows its error until a later load succeeds', asyn
   await reconnect();
   assert.equal(section('In progress').querySelectorAll('div.error-box').length, 0);
   assert.deepEqual(ids(rows('In progress')), ['3', '1']);
-  assert.deepEqual(rows('Recent'), []);
+  assert.deepEqual(rows('History'), []);
 });

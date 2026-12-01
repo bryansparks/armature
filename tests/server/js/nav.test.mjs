@@ -52,8 +52,9 @@ test('the sidebar links to the first allowed view of a section', () => {
   assert.equal(workflows.views[0], 'triggers');
 });
 
-test('the landing page is the first page of its section', async () => {
+test('the landing page is Waiting for you, the first page of the Inbox', async () => {
   const { DEFAULT_VIEW } = await import(new URL('router.js', STATIC));
+  assert.equal(DEFAULT_VIEW, 'gates');
   assert.equal(sectionFor(DEFAULT_VIEW, EVERY_VIEW).views[0], DEFAULT_VIEW);
 });
 

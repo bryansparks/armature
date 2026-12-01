@@ -35,14 +35,18 @@ from armature.server.db.schema import (
     settings,
     users,
     versions,
+    workflows,
 )
 from armature.server.insights import jobs as insights_jobs
+from armature.server.tools import handoff
 
 router = APIRouter()
 
 # JSON escaping can roughly double a body, so the request limit sits above the stored cap.
 DEFS_BODY_LIMIT = 2 * defs.BODY_MAX + 64 * 1024
 DEFS_PATHS = ("/api/workflows", "/api/workflows/", "/api/documents", "/api/documents/")
+CALLEES_CACHE_MAX = 4096
+_CALLEES: dict[str, list[str]] = {}
 
 
 class CreateBody(BaseModel):
@@ -148,7 +152,27 @@ def _list(request: Request, session: Session, kind: defs.Kind, team: str | None,
     extra = (versions.c.note,) if kind is defs.WORKFLOW else None
     with _refusals(), server(request).engine.connect() as conn:
         access = _load_access(conn, session)
-        return defs.listing(conn, kind, access, team=team, project=project, doc_kind=doc_kind, extra=extra)
+        listed = defs.listing(conn, kind, access, team=team, project=project, doc_kind=doc_kind, extra=extra)
+        return _with_callees(conn, listed) if kind is defs.WORKFLOW else listed
+
+
+def _with_callees(conn: Connection, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each workflow's ``callees``, parsed once per version since a version's body never changes."""
+    current = conn.execute(select(workflows.c.id, versions.c.id.label("version_id")).select_from(workflows.join(
+        versions, (versions.c.object_kind == "workflow") & (versions.c.object_id == workflows.c.id)
+        & (versions.c.version == workflows.c.current_version))).where(workflows.c.id.in_([i["id"] for i in items]))).all()
+    known = {row.version_id: hit for row in current if (hit := _CALLEES.get(row.version_id)) is not None}
+    missing = [row.version_id for row in current if row.version_id not in known]
+    fresh = {version_id: handoff.callees(body) for version_id, body in conn.execute(
+        select(versions.c.id, versions.c.body).where(versions.c.id.in_(missing)))} if missing else {}
+    parsed = {**known, **fresh}
+    by_workflow = {row.id: parsed.get(row.version_id, []) for row in current}
+    if len(_CALLEES) + len(fresh) > CALLEES_CACHE_MAX:
+        _CALLEES.clear()
+    _CALLEES.update(fresh)
+    for item in items:
+        item["callees"] = by_workflow.get(item["id"], [])
+    return items
 
 
 def _detail(request: Request, session: Session, kind: defs.Kind, object_id: str) -> dict[str, Any]:

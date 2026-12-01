@@ -8,7 +8,7 @@ export const NAV_LABELS = {
 export const NAV_PARENT = { team: 'teams', project: 'projects', run: 'runs', subject: 'subjects', workflow: 'workflows', resident: 'workflows', 'new-workflow': 'workflows', document: 'roles', 'new-document': 'roles', webhook: 'webhooks', trigger: 'triggers' };
 
 export const NAV_SECTIONS = [
-  { id: 'inbox', title: 'Inbox', icon: 'inbox', views: ['overview', 'gates'] },
+  { id: 'inbox', title: 'Inbox', icon: 'inbox', views: ['gates', 'overview'] },
   { id: 'activity', title: 'Activity', icon: 'pulse', views: ['runs', 'subjects', 'trends'] },
   { id: 'insights', title: 'Insights', icon: 'bars', views: ['insights'] },
   { id: 'workflows', title: 'Workflows', icon: 'flow', views: ['workflows', 'workflow-guide', 'triggers'] },

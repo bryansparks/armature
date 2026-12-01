@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from sqlalchemy import and_, case, delete, exists, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from armature.events import location
 from armature.server import actions, audit, display, invites, rbac, subjects, trigger
 from armature.server import connections as vendor_connections
 from armature.server import secrets as secret_store
@@ -744,7 +745,7 @@ def list_runs(request: Request, team: str | None = None, project: str | None = N
     name = func.coalesce(workflows.c.name, runs.c.workflow_name)
     if workflow:
         query = query.where(name == workflow)
-    chosen = sorted({w.strip() for w in (workflow_list or "").split(",") if w.strip()})[:MAX_WORKFLOW_FILTER]
+    chosen = list(dict.fromkeys(w.strip() for w in (workflow_list or "").split(",") if w.strip()))[:MAX_WORKFLOW_FILTER]
     if chosen:
         query = query.where(name.in_(chosen))
     if subject:
@@ -793,7 +794,7 @@ def list_runs(request: Request, team: str | None = None, project: str | None = N
                "cost_usd": float(r.cost_usd) if r.cost_usd is not None and settings["show_cost"] else None,
                **about(r.subject, r.summary), "thread": r.thread, "pr": pulls.get((r.subject, r.team_id)),
                "outcome": r.outcome, "fix_outcome": _fix_outcome(r.trigger_ref), "risk": r.risk,
-               "trigger": started[r.id], "location": r.location, "job": job_of.get(r.id),
+               "trigger": started[r.id], "location": location.stored(r.location), "job": job_of.get(r.id),
                "host_cancel": actions.host_cancel(configured, r._mapping),
                **({"group_size": r.group_size} if group else {})}
               for r in rows]

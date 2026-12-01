@@ -494,7 +494,7 @@ export async function render(root, { args, signal }) {
     const placed = JSON.stringify(run.location || null);
     if (placed !== shownLocation) {
       shownLocation = placed;
-      append(clear(locationSlot), [locationChip(run.location)]);
+      append(clear(locationSlot), [element('span', { class: 'muted' }, 'Ran on '), locationChip(run.location)]);
     }
     const isOpen = !TERMINAL.has(run.status);
     progressText.hidden = !isOpen;

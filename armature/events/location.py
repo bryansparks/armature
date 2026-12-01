@@ -74,6 +74,11 @@ def parse(value: Any, trusted: bool = False) -> dict[str, Any] | None:
                 same_user=trusted and value.get("same_user") is True)
 
 
+def stored(value: Any) -> Any:
+    """A stored location as a reader shows it: rebuilt when it parses, so an old local label reads as today's."""
+    return parse(value, trusted=True) or value
+
+
 def from_placement(value: Any) -> dict[str, Any] | None:
     """The location an ops step's ``placement`` names, or None when it names none or never launched."""
     if not isinstance(value, dict) or value.get("launched") is False:

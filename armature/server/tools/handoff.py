@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy import select, update
 
 from armature.packs.params import is_template
-from armature.server import audit, broker, defs, worker
+from armature.server import audit, broker, calls, defs, worker
 from armature.server.db.schema import audit as audit_rows
 from armature.server.db.schema import jobs, runs, workflows
 from armature.server.tools import Call, ToolError
@@ -25,18 +25,30 @@ AGAIN_ADAPTER = "workflow/again"
 KEY_MAX = 191
 
 
+def named_in(data: Any, adapter: str = ADAPTER, step: str | None = None) -> list[Any]:
+    """The with.workflow of each stage of a parsed workflow that runs ``adapter``, only ``step`` when given."""
+    found = []
+    stages = data.get("stages") if isinstance(data, dict) else None
+    adapters = data.get("adapters") if isinstance(data, dict) else None
+    for stage in stages if isinstance(stages, list) else []:
+        if isinstance(stage, dict) and (step is None or stage.get("id") == step) and stage.get("adapter") == adapter \
+                and not (isinstance(adapters, dict) and adapter in adapters):
+            given = stage.get("with")
+            found.append(given.get("workflow") if isinstance(given, dict) else None)
+    return found
+
+
 def _named(conn: Any, job: Any, step: str, adapter: str = ADAPTER) -> list[Any]:
     """The with.workflow of each ``step`` stage that runs ``adapter``, in the bodies broker.step_tools reads."""
-    found = []
-    for data in map(worker._load, broker.step_bodies(conn, job)):
-        stages = data.get("stages") if isinstance(data, dict) else None
-        adapters = data.get("adapters") if isinstance(data, dict) else None
-        for stage in stages if isinstance(stages, list) else []:
-            if isinstance(stage, dict) and stage.get("id") == step and stage.get("adapter") == adapter \
-                    and not (isinstance(adapters, dict) and adapter in adapters):
-                given = stage.get("with")
-                found.append(given.get("workflow") if isinstance(given, dict) else None)
-    return found
+    return [name for data in map(worker._load, broker.step_bodies(conn, job)) for name in named_in(data, adapter, step)]
+
+
+def callees(body: str | None) -> list[str]:
+    """The workflows a workflow body runs, by ``call:`` and by a handoff that names its target as a literal."""
+    data = worker._load(body)
+    names = [workflow for _, workflow, _ in calls.refs(data)]
+    names += [name for name in named_in(data) if isinstance(name, str) and not is_template(name)]
+    return list(dict.fromkeys(names))
 
 
 def _check_target(conn: Any, run_id: str, step: str, name: str) -> None:

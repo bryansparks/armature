@@ -315,6 +315,7 @@ def run_query():
 def summary_of(row: Any) -> dict[str, Any]:
     summary = dict(row._mapping)
     summary["cost_usd"] = float(summary["cost_usd"]) if summary["cost_usd"] is not None else None
+    summary["location"] = location.stored(summary["location"])
     return summary
 
 

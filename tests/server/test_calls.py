@@ -105,6 +105,21 @@ def test_saving_checks_the_callees_inputs_and_both_orders_of_a_cycle(world):
     assert {e["code"] for e in validated.json()["validation"]["errors"]} == {"CALL_UNRESOLVED"}
 
 
+def test_the_workflow_list_names_what_each_current_version_runs(world):
+    _seed(world, _project(world), "child", CHILD)
+    handing = PARENT + "  - id: hand\n    adapter: workflow/handoff\n    with:\n      workflow: next\n" \
+        "  - id: templated\n    adapter: workflow/handoff\n    with:\n      workflow: \"{{ target }}\"\n"
+    parent = _seed(world, _project(world), "parent", handing)
+    admin = _client(world, "admin")
+
+    def listed():
+        return {w["name"]: w["callees"] for w in admin.get("/api/workflows").json()["workflows"]}
+
+    assert {name: listed()[name] for name in ("child", "parent")} == {"child": [], "parent": ["child", "next"]}
+    assert _save(admin, parent, PARENT).status_code == 200
+    assert listed()["parent"] == ["child"]
+
+
 def test_a_callee_with_callers_cannot_be_deleted_or_renamed(world):
     child = _seed(world, _project(world), "child", CHILD)
     _seed(world, _project(world), "parent", PARENT)

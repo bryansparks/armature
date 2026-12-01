@@ -497,6 +497,24 @@ def test_list_rows_name_the_author_and_the_latest_runs_environment(engine, keyri
     assert listed[latest]["job"]["status"] == "running" and listed[seeded["first"]]["job"] is None
 
 
+def test_a_local_run_stored_under_an_older_label_reads_local(engine, keyring, seeded):
+    stored = [{"kind": "local", "label": "Armature", "chip": "Apple M1"},
+              {"kind": "local", "label": "Armature (same user)", "chip": "Apple M1", "same_user": True},
+              {"kind": "local", "label": "Local"},
+              {"kind": "tap-linux", "label": "TAP Linux"}]
+    with engine.begin() as conn:
+        ids = [_run(conn, seeded["own"], "code-review", at(10, minute), f"acme/app#{90 + minute}")
+               for minute in range(len(stored))]
+        for run_id, where in zip(ids, stored, strict=True):
+            conn.execute(update(runs).where(runs.c.id == run_id).values(location=where))
+        assert load_summary(conn, ids[0])["location"]["label"] == "Local"
+    client = _client(engine, keyring, seeded, "viewer")
+    listed = {r["id"]: r["location"] for r in client.get("/api/runs?every=1").json()["runs"]}
+    assert [listed[run_id]["label"] for run_id in ids] == ["Local", "Local (same user)", "Local", "TAP Linux"]
+    subjects_listed = {r["subject"]: r["location"] for r in client.get("/api/subjects").json()["subjects"]}
+    assert subjects_listed["acme/app#90"]["label"] == "Local"
+
+
 def _poller(conn, team_id, workflow, *, project_id=None, enabled=True, **config):
     trigger_id = new_id()
     workflow_id = conn.execute(select(workflows.c.id).where(workflows.c.name == workflow)).scalar()

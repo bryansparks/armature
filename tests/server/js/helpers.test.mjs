@@ -25,9 +25,9 @@ function stubFetch(responses) {
   return calls;
 }
 
-test('parseHash defaults to the overview', () => {
-  assert.deepEqual({ ...parseHash(''), query: String(parseHash('').query) }, { name: 'overview', args: [], query: '' });
-  assert.equal(parseHash('#/').name, 'overview');
+test('parseHash defaults to Waiting for you', () => {
+  assert.deepEqual({ ...parseHash(''), query: String(parseHash('').query) }, { name: 'gates', args: [], query: '' });
+  assert.equal(parseHash('#/').name, 'gates');
 });
 
 test('parseHash splits name, args, and query', () => {

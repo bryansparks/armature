@@ -36,8 +36,8 @@ step can be skipped and done later. The server never starts a runner itself.
 The Runners step makes a runner key, shows the `armature runner` command with
 a copy button, and shows the runner when it first checks in. The Runners and
 Webhooks steps show `public_origin`, the address runners and webhooks use. It
-lives in `server.yaml` only, so change it there and restart the server. The Overview shows "Finish setup" until every step is
-done or skipped, or you hide the checklist.
+lives in `server.yaml` only, so change it there and restart the server. The Setup tab under Settings shows how many
+steps are done.
 
 Setup mode is locked down:
 

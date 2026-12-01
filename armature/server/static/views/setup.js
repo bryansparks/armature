@@ -22,7 +22,6 @@ export const STEPS = [
   { id: 'webhooks', label: 'Webhooks' },
 ];
 export const SKIPPED_KEY = 'setup.skipped';
-export const DISMISSED_KEY = 'setup.dismissed';
 const INSTANCE_SCOPE = '*';
 
 export const MODEL_CHOICES = {
@@ -54,8 +53,6 @@ export function setupProgress(snapshot) {
   const open = STEPS.filter((step) => !done.has(step.id) && !skipped.has(step.id));
   return { done, count: done.size, total: STEPS.length, next: open[0]?.id || null, complete: !open.length };
 }
-
-export const showBanner = (snapshot) => !snapshot.dismissed && !setupProgress(snapshot).complete;
 
 export function modelRequests(teamId, choiceId, values) {
   const choice = MODEL_CHOICES[choiceId];
@@ -108,7 +105,7 @@ export function runnerCommand(address, key, capabilities = ['llm', 'git']) {
 async function settingsValues() {
   const rows = listOf(await api('/api/settings').catch(() => ({ settings: [] })), 'settings').filter((row) => row.scope === INSTANCE_SCOPE);
   const value = (key) => rows.find((row) => row.key === key)?.value;
-  return { skipped: Array.isArray(value(SKIPPED_KEY)) ? value(SKIPPED_KEY) : [], dismissed: value(DISMISSED_KEY) === true };
+  return { skipped: Array.isArray(value(SKIPPED_KEY)) ? value(SKIPPED_KEY) : [] };
 }
 
 export async function loadSnapshot(teamId) {
@@ -445,10 +442,6 @@ export async function render(root, { args, query, signal }) {
       const skipped = [...new Set([...snapshot.skipped, active])];
       if (await attempt(status, skip, () => putSetting(SKIPPED_KEY, skipped))) location.hash = hashFor('setup', next ? [next.id] : []);
     });
-    const hide = element('button', { type: 'button', class: 'link-button' }, 'Hide the setup checklist');
-    hide.addEventListener('click', async () => {
-      if (await attempt(status, hide, () => putSetting(DISMISSED_KEY, true))) location.hash = '#/overview';
-    });
     const teamPicker = snapshot.teams.length > 1 ? element('select', { id: 'setup-team', 'aria-label': 'Team' }, snapshot.teams.map((team) => element('option', { value: team.id }, team.name))) : null;
     if (teamPicker) {
       teamPicker.value = teamId;
@@ -458,9 +451,8 @@ export async function render(root, { args, query, signal }) {
       element('p', {}, `${progress.count} of ${progress.total} done.`, teamPicker ? [' Team: ', teamPicker] : null), steps,
       card(heading, ...(await stepBody(active, snapshot, (createdTeam) => { if (typeof createdTeam === 'string') teamId = createdTeam; draw(); }, announce, signal)),
         element('div', { class: 'wf-actions' }, progress.done.has(active) || !next ? null : skip,
-          next ? element('a', { class: 'btn', href: hashFor('setup', [next.id]) }, `Next: ${next.label}`) : link('#/overview', 'Go to the overview', { class: 'btn' })),
-        status),
-      element('p', {}, hide));
+          next ? element('a', { class: 'btn', href: hashFor('setup', [next.id]) }, `Next: ${next.label}`) : link(hashFor('gates'), 'Go to the inbox', { class: 'btn' })),
+        status));
     if (focusHeading || args[0]) requestAnimationFrame(() => heading.focus());
     focusHeading = true;
   }
