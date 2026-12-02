@@ -6,12 +6,17 @@ team's workflow. Each step queues at most one job, so a retried step gets the jo
 workflow.again: queue the caller's own workflow once more, at its current version, under the calling job's
 concurrency key, so the new run waits for this one to end and anything that supersedes the key supersedes it too. A
 dry run never reaches it, since the broker answers every write tool's dry run itself.
+
+Both stop once the caller's chain has queued CHAIN_MAX runs through either tool in CHAIN_HOURS. A chain is the
+caller's thread, or with no thread the runs that queued it, so a workflow that runs again on every run, or two that
+hand off to each other, can't requeue forever.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from armature.packs.params import is_template
 from armature.server import audit, broker, defs, worker
@@ -23,6 +28,9 @@ from armature.spec.contract_io import InputError, resolve_inputs
 ADAPTER = "workflow/handoff"
 AGAIN_ADAPTER = "workflow/again"
 KEY_MAX = 191
+CHAIN_MAX = 20
+CHAIN_HOURS = 24
+CHAIN_ACTIONS = ("run.again", "run.handoff")
 
 
 def _named(conn: Any, job: Any, step: str, adapter: str = ADAPTER) -> list[Any]:
@@ -67,6 +75,37 @@ def _queued_again(conn: Any, run_id: str, step: str) -> Any:
     return None
 
 
+def _queued_by(conn: Any, run_id: str, since: datetime) -> str | None:
+    """The run whose workflow.again or workflow.handoff call queued ``run_id`` since ``since``, if one did."""
+    job = conn.execute(select(jobs).where(jobs.c.run_id == run_id).order_by(jobs.c.created_at, jobs.c.id)).first()
+    if job is None or job.created_at < since:
+        return None
+    handed = worker._handoff_ref(job)
+    if handed is not None:
+        return handed[1]["run_id"]
+    if job.rerun_of is None:
+        return None
+    details = conn.execute(select(audit_rows.c.detail).where(audit_rows.c.action == "run.again",
+                                                             audit_rows.c.target_id == job.rerun_of)).scalars()
+    return job.rerun_of if any(isinstance(d, dict) and d.get("job_id") == job.id for d in details) else None
+
+
+def _check_chain(conn: Any, caller: Any, now: datetime) -> None:
+    since = now - timedelta(hours=CHAIN_HOURS)
+    if caller.thread:
+        links = conn.execute(select(func.count()).select_from(
+            audit_rows.join(runs, runs.c.id == audit_rows.c.target_id)).where(
+            audit_rows.c.team_id == caller.team_id, audit_rows.c.action.in_(CHAIN_ACTIONS),
+            audit_rows.c.at >= since, runs.c.thread == caller.thread)).scalar()
+    else:
+        links, run_id = 0, caller.id
+        while links < CHAIN_MAX and (run_id := _queued_by(conn, run_id, since)) is not None:
+            links += 1
+    if links >= CHAIN_MAX:
+        raise ToolError(429, f"This chain of runs already queued {CHAIN_MAX} runs through workflow.again or "
+                             f"workflow.handoff in {CHAIN_HOURS} hours, its limit.")
+
+
 def again(call: Call, params: dict[str, Any]) -> dict[str, Any]:
     if call.engine is None:
         raise ToolError(500, "workflow.again needs the server's database.")
@@ -83,6 +122,7 @@ def again(call: Call, params: dict[str, Any]) -> dict[str, Any]:
         first = _queued_again(conn, call.run_id, call.step_id)
         if first is not None:
             return {"queued": True, "run_id": first.run_id, "job_id": first.id, "workflow": target.name}
+        _check_chain(conn, caller, call.now)
         # The run's newest job holds it, so its key is the one the next run waits behind.
         own = conn.execute(select(jobs.c.concurrency_key).where(jobs.c.run_id == call.run_id)
                            .order_by(jobs.c.created_at.desc(), jobs.c.id.desc())).first()
@@ -136,6 +176,7 @@ def handoff(call: Call, params: dict[str, Any]) -> dict[str, Any]:
             jobs.c.trigger_id.is_(None), jobs.c.delivery_id.is_(None))).first()
         if first is not None:
             return {"queued": True, "run_id": first.run_id, "job_id": first.id, "workflow": first.name}
+        _check_chain(conn, caller, call.now)
         target = defs.resolve_workflow(conn, name, caller.team_id, caller.project_id)
         # MySQL compares names without case, so the name is matched again here.
         if target is None or target.name != name:

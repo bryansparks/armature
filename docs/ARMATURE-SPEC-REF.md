@@ -360,6 +360,23 @@ a `with:` that fails the schema (or has no adapter/call to belong to) is
 
 Minimal worked example: `examples/packs/hello/`.
 
+The built-in `workflow` pack chains runs on the server. Both adapters write,
+so a dry run queues nothing.
+
+- `workflow/handoff` queues a run of another stored workflow that this run's
+  project resolves by name, with `with.inputs` checked against that
+  workflow's `contracts.inputs`. The stage must name its target as a literal
+  `with.workflow`, never a template, and a workflow can't hand off to itself.
+- `workflow/again` queues the calling workflow once more, at its current
+  version, as a rerun of this run. It runs under the calling job's
+  concurrency key, so the new run waits for this one to end, and a job with
+  no concurrency key is refused.
+
+A retried step gets back the job its first call queued. A chain of runs
+(the caller's thread, or the runs that queued it when it has no thread) can
+queue at most 20 runs through either adapter in 24 hours. Past that, the
+step fails with a 429 that names the limit.
+
 ---
 
 ## skill_library:

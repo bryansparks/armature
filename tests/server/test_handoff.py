@@ -1,6 +1,7 @@
 """workflow.handoff: a step queues a run of another stored workflow in its own project, through the broker."""
 from __future__ import annotations
 
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -483,3 +484,76 @@ def test_again_refuses_a_step_whose_stage_doesnt_name_it_even_past_the_broker(sq
                                             "workflow/again."):
             handoff.again(call, {"inputs": {"resume": "{}"}})
     assert len(_jobs(sqlite_engine, world.workflow)) == 1
+
+
+def _links(engine, clock, world, target, count, *, hours_ago=0):
+    """``count`` earlier again or handoff calls from ``target``, as the audit rows they left."""
+    with engine.begin() as conn:
+        for n in range(count):
+            conn.execute(insert(audit).values(id=new_id(), at=clock() - timedelta(hours=hours_ago),
+                                              team_id=world.team, target_kind="run", target_id=target, detail={},
+                                              action=("run.again", "run.handoff")[n % 2]))
+
+
+def _run_in(engine, clock, world, thread):
+    run_id = new_id()
+    with engine.begin() as conn:
+        conn.execute(insert(runs).values(id=run_id, team_id=world.team, project_id=world.project,
+                                         workflow_id=world.workflow, status="succeeded", started_at=clock(),
+                                         thread=thread))
+    return run_id
+
+
+def test_a_thread_stops_queueing_at_the_chain_cap(app, sqlite_engine, clock, keyed, approve, world):
+    from armature.server.tools import handoff
+
+    _links(sqlite_engine, clock, world, _run_in(sqlite_engine, clock, world, "jira:MEMTEMDIS-12"),
+           handoff.CHAIN_MAX - 1)
+    _links(sqlite_engine, clock, world, keyed.id, 5, hours_ago=25)
+    _ok(_handoff(app, keyed, workflow="approve", inputs=ISSUE))
+    _refused(_again(app, keyed, inputs={"resume": "{}"}), 429,
+             f"This chain of runs already queued {handoff.CHAIN_MAX} runs through workflow.again or "
+             f"workflow.handoff in {handoff.CHAIN_HOURS} hours, its limit.")
+    assert [j.id for j in _jobs(sqlite_engine, world.workflow) if j.rerun_of] == []
+
+
+def test_a_retried_step_past_the_cap_still_gets_its_first_job(app, sqlite_engine, clock, keyed, approve, world):
+    from armature.server.tools import handoff
+
+    handed = _ok(_handoff(app, keyed, workflow="approve", inputs=ISSUE))
+    again = _ok(_again(app, keyed, inputs={"resume": "{}"}))
+    _links(sqlite_engine, clock, world, keyed.id, handoff.CHAIN_MAX)
+    assert _ok(_handoff(app, keyed, workflow="approve", inputs=ISSUE)) == handed
+    assert _ok(_again(app, keyed, inputs={"resume": "{}"})) == again
+
+
+def test_another_threads_chain_leaves_this_one_alone(app, sqlite_engine, clock, keyed, approve, world):
+    from armature.server.tools import handoff
+
+    _links(sqlite_engine, clock, world, _run_in(sqlite_engine, clock, world, "jira:OTHER-1"), handoff.CHAIN_MAX)
+    _ok(_handoff(app, keyed, workflow="approve", inputs=ISSUE))
+    _ok(_again(app, keyed, inputs={"resume": "{}"}))
+
+
+def test_with_no_thread_the_runs_that_queued_the_caller_are_its_chain(app, sqlite_engine, clock, run, approve,
+                                                                      world, monkeypatch):
+    from armature.server.tools import handoff
+
+    root = _run_in(sqlite_engine, clock, world, None)
+    again, again_job = _run_in(sqlite_engine, clock, world, None), new_id()
+    handed = _run_in(sqlite_engine, clock, world, None)
+    with sqlite_engine.begin() as conn:
+        for job_id, run_id, columns in ((again_job, again, {"rerun_of": root}),
+                                        (new_id(), handed, {"concurrency_key": f"handoff:{again}:handoff"})):
+            conn.execute(insert(jobs).values(id=job_id, team_id=world.team, project_id=world.project,
+                                             workflow_id=world.workflow, workflow_version=1, run_id=run_id,
+                                             inputs={}, status="succeeded", attempts=1, created_at=clock(),
+                                             **columns))
+        conn.execute(insert(audit).values(id=new_id(), at=clock(), team_id=world.team, action="run.again",
+                                          target_kind="run", target_id=root, detail={"job_id": again_job}))
+        conn.execute(update(runs).where(runs.c.id == run.id).values(thread=None))
+        conn.execute(update(jobs).where(jobs.c.id == run.job).values(concurrency_key=f"handoff:{handed}:handoff"))
+    monkeypatch.setattr(handoff, "CHAIN_MAX", 3)
+    _refused(_handoff(app, run, workflow="approve", inputs=ISSUE), 429, "This chain of runs already queued 3 runs")
+    monkeypatch.setattr(handoff, "CHAIN_MAX", 4)
+    _ok(_handoff(app, run, workflow="approve", inputs=ISSUE))

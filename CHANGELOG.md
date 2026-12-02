@@ -72,6 +72,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `workflow/again` and `workflow/handoff` refuse with a 429 once a chain of
+  runs, by thread or by the runs that queued it, has queued 20 runs through
+  them in 24 hours, so a run that requeues itself or two workflows that hand
+  off to each other stop.
 - `eval/replay-start` selects rounds before it locks the experiment, parses
   each workflow version once, and has a 600-second timeout. A rerun queues
   again each replay that failed or was canceled, such as one a deploy
