@@ -43,10 +43,9 @@ def _line(value: Any) -> str | None:
     return "".join(ch for ch in value.strip() if ch.isprintable())[:FIELD_MAX] or None
 
 
-def local_label(chip: str | None, machine: str | None, same_user: bool = False) -> str:
-    name = chip.removeprefix("Apple ").strip() if chip and chip.startswith("Apple ") else (chip or machine)
-    where = "local, same user" if same_user else "local"
-    return f"{name} ({where})" if name else where.capitalize()
+def local_label(same_user: bool = False) -> str:
+    # Naming the host chip reads as if the work ran on that exact machine.
+    return "Local (same user)" if same_user else "Local"
 
 
 def make(kind: str, label: Any = None, **fields: Any) -> dict[str, Any]:
@@ -54,7 +53,7 @@ def make(kind: str, label: Any = None, **fields: Any) -> dict[str, Any]:
     kept = {k: v for k in FIELDS if (v := _line(fields.get(k)))}
     same_user = kind in SAME_USER_KINDS and fields.get("same_user") is True
     if kind == LOCAL:
-        label = local_label(kept.get("chip"), kept.get("machine"), same_user)
+        label = local_label(same_user)
     elif kind == REMOTE:
         label = _line(label) or LABELS[REMOTE]
     else:
@@ -73,6 +72,11 @@ def parse(value: Any, trusted: bool = False) -> dict[str, Any] | None:
     label = value.get("label") if trusted or value["kind"] != REMOTE else None
     return make(value["kind"], label, **{k: value.get(k) for k in FIELDS},
                 same_user=trusted and value.get("same_user") is True)
+
+
+def stored(value: Any) -> Any:
+    """A stored location as a reader shows it: rebuilt when it parses, so an old local label reads as today's."""
+    return parse(value, trusted=True) or value
 
 
 def from_placement(value: Any) -> dict[str, Any] | None:

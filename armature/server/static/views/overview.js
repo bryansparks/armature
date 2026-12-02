@@ -3,20 +3,11 @@ import { ago, card, clear, duration, element, empty, errorBox, link, loading, mo
 import { hours, loadDisplay, workflowLabel } from '../display.js';
 import { every, subscribe } from '../live.js';
 import { hashFor } from '../router.js';
-import { isAdmin } from '../session.js';
 import { runStatus } from './runs.js';
 
 const POLL_MS = 15000;
 const REFRESH_AFTER_MS = 3000;
 const ALERT_TONE = { failed: 'warn', lost: 'warn', credential: 'bad' };
-
-async function setupBanner(slot) {
-  const { loadSnapshot, setupProgress, showBanner } = await import('./setup.js');
-  const snapshot = await loadSnapshot().catch(() => null);
-  if (!snapshot || !showBanner(snapshot)) return;
-  const { count, total } = setupProgress(snapshot);
-  slot.append(element('div', { class: 'banner' }, link(hashFor('setup'), `Finish setup (${count} of ${total} done)`)));
-}
 
 function outcomeCell(run) {
   const status = runStatus(run, null);
@@ -96,9 +87,7 @@ export async function render(root, { query, signal }) {
   const alertArea = element('div', { class: 'alerts' });
   const runningBand = element('div', { class: 'running-band', 'aria-live': 'polite' });
   const body = element('div', {}, loading());
-  const setupSlot = element('div');
-  root.append(setupSlot, alertArea, element('h2', {}, 'Running now'), runningBand, body);
-  if (isAdmin()) setupBanner(setupSlot);
+  root.append(alertArea, element('h2', {}, 'Running now'), runningBand, body);
 
   const scope = new URLSearchParams(team ? { team } : {});
   const path = `/api/overview?${scope}`;

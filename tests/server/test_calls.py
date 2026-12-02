@@ -105,6 +105,21 @@ def test_saving_checks_the_callees_inputs_and_both_orders_of_a_cycle(world):
     assert {e["code"] for e in validated.json()["validation"]["errors"]} == {"CALL_UNRESOLVED"}
 
 
+def test_the_workflow_list_names_what_each_current_version_runs(world):
+    _seed(world, _project(world), "child", CHILD)
+    handing = PARENT + "  - id: hand\n    adapter: workflow/handoff\n    with:\n      workflow: next\n" \
+        "  - id: templated\n    adapter: workflow/handoff\n    with:\n      workflow: \"{{ target }}\"\n"
+    parent = _seed(world, _project(world), "parent", handing)
+    admin = _client(world, "admin")
+
+    def listed():
+        return {w["name"]: w["callees"] for w in admin.get("/api/workflows").json()["workflows"]}
+
+    assert {name: listed()[name] for name in ("child", "parent")} == {"child": [], "parent": ["child", "next"]}
+    assert _save(admin, parent, PARENT).status_code == 200
+    assert listed()["parent"] == ["child"]
+
+
 def test_a_callee_with_callers_cannot_be_deleted_or_renamed(world):
     child = _seed(world, _project(world), "child", CHILD)
     _seed(world, _project(world), "parent", PARENT)
@@ -166,7 +181,8 @@ def test_enqueue_pins_callees_and_unions_their_requires(world, tmp_path):
     assert set(bundle.calls) == {"manifest.json", "child@1.yaml"}
     assert json.loads(bundle.calls["manifest.json"]) == {"pins": {"child": 1}}
     assert bundle.calls["child@1.yaml"] == f"{STORED_WORKFLOW_HEADER}\n{CHILD}"
-    assert bundle.payload()["bundle_version"] == BUNDLE_VERSION
+    # Only a replay's bundle, which carries stubs, needs a runner that reads the newest version.
+    assert bundle.payload()["bundle_version"] == worker.ROLES_BUNDLE_VERSION and "stubs" not in bundle.payload()
     write_bundle(tmp_path, bundle.workflow, bundle.calls)
     assert BundleCallResolver(tmp_path / "calls").resolve("child", None).version == 1
     assert (tmp_path / "calls" / "child@1.yaml").stat().st_mode & 0o777 == 0o600
@@ -468,5 +484,5 @@ def test_an_agent_step_only_in_a_callee_gets_its_skill_model_and_hosts(world):
     bundle = _bundle(world, job)
     assert bundle.skills == {"kotlin-review": "skill body"}
     assert json.loads(bundle.secrets["ARMATURE_AGENT_MODELS"]) == {
-        "review": {"model": "claude-x", "env": {"ANTHROPIC_API_KEY": "k"}}}
+        "review": {"model": "claude-x", "provider": "anthropic", "alias": "review", "env": {"ANTHROPIC_API_KEY": "k"}}}
     assert bundle.secrets["ARMATURE_GIT_HOSTS"] == "github.com"

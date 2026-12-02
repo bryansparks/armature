@@ -36,8 +36,8 @@ step can be skipped and done later. The server never starts a runner itself.
 The Runners step makes a runner key, shows the `armature runner` command with
 a copy button, and shows the runner when it first checks in. The Runners and
 Webhooks steps show `public_origin`, the address runners and webhooks use. It
-lives in `server.yaml` only, so change it there and restart the server. The Overview shows "Finish setup" until every step is
-done or skipped, or you hide the checklist.
+lives in `server.yaml` only, so change it there and restart the server. The Setup tab under Settings shows how many
+steps are done.
 
 Setup mode is locked down:
 
@@ -279,7 +279,8 @@ Other options:
   Runners page and each run's location chip show "same user".
   `--capability claude-code` or `codex` needs `--job-user` and
   `--agent-user`, or `--same-user`, and the server's own worker never runs
-  agent jobs. A workflow with an `agent:` stage pushes only from a runner
+  agent jobs. A workflow with an `agent:` stage pushes, or records and marks
+  a branch review, only from a runner
   with `--agent-user`, or from a runner that registered with `--same-user`
   and still holds the run's job. The server checks what the runner reported
   when it connected, never what the run says about itself.

@@ -1,4 +1,4 @@
-export const DEFAULT_VIEW = 'overview';
+export const DEFAULT_VIEW = 'runs';
 
 function decode(part) {
   try {

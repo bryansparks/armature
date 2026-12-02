@@ -10,7 +10,10 @@ from sqlalchemy.engine import Connection
 from armature.server.db.schema import runner_keys, runs, users, webhook_deliveries, webhooks
 
 KIND_LABELS = {"pr": "Pull request", "jira": "Jira", "linear": "Linear", "schedule": "Schedule", "cron": "Schedule",
-               "slack": "Slack", "webhook": "Webhook", "cli": "Command line", "dry_run": "Test run", "test": "Test run"}
+               "slack": "Slack", "webhook": "Webhook", "cli": "Command line", "dry_run": "Test run", "test": "Test run",
+               "merged": "PR merged", "fix": "Fix request", "daily": "Daily schedule", "ci": "CI build",
+               "discuss": "PR discussion", "handoff": "Handed off", "port": "Port request", "manual": "Manual"}
+HOOK_LABELS = {"github": "GitHub", "slack": "Slack", "jira": "Jira", "linear": "Linear"}
 
 
 def columns() -> list:
@@ -69,7 +72,9 @@ def describe(conn: Connection, rows: Iterable[Mapping[str, Any]]) -> dict[str, d
         hook = hooks.get(_text(ref.get("webhook_id"))) if row["trigger_kind"] == "webhook" else None
         username = names.get(row["trigger_user_id"])
         if hook is not None:
-            described[row["id"]] = {"label": hook, "detail": events.get(_text(ref.get("delivery_id")))}
+            event = events.get(_text(ref.get("delivery_id")))
+            described[row["id"]] = {"label": HOOK_LABELS.get(hook, hook),
+                                    "detail": event.replace("_", " ").capitalize() if event else event}
         elif username is not None:
             described[row["id"]] = {"label": username, "detail": "manual"}
         else:

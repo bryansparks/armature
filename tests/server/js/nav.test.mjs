@@ -4,8 +4,8 @@ import { test } from 'node:test';
 const STATIC = new URL('../../../armature/server/static/', import.meta.url);
 const { NAV_LABELS, NAV_PARENT, NAV_SECTIONS, sectionFor, tabsFor, visibleSections } = await import(new URL('nav.js', STATIC));
 
-const EVERY_VIEW = ['overview', 'gates', 'runs', 'subjects', 'trends', 'teams', 'projects', 'status', 'workflows', 'workflow-guide', 'roles', 'packs',
-  'setup', 'users', 'secrets', 'runner-keys', 'runners', 'aws', 'webhooks', 'triggers', 'settings'];
+const EVERY_VIEW = ['overview', 'gates', 'runs', 'subjects', 'trends', 'insights', 'teams', 'projects', 'status', 'workflows', 'workflow-guide', 'roles', 'packs',
+  'setup', 'users', 'secrets', 'runner-keys', 'runners', 'aws', 'webhooks', 'repos', 'triggers', 'settings'];
 
 test('every sidebar view is in exactly one section', () => {
   const placed = NAV_SECTIONS.flatMap(({ views }) => views);
@@ -14,7 +14,7 @@ test('every sidebar view is in exactly one section', () => {
 });
 
 test('a view maps to its section', () => {
-  assert.equal(sectionFor('gates', EVERY_VIEW).id, 'inbox');
+  assert.equal(sectionFor('gates', EVERY_VIEW).id, 'activity');
   assert.equal(sectionFor('webhooks', EVERY_VIEW).id, 'events');
   assert.equal(sectionFor('runner-keys', EVERY_VIEW).id, 'settings');
 });
@@ -52,18 +52,21 @@ test('the sidebar links to the first allowed view of a section', () => {
   assert.equal(workflows.views[0], 'triggers');
 });
 
-test('the landing page is the first page of its section', async () => {
+test('the landing page is Runs, the first page of Activity', async () => {
   const { DEFAULT_VIEW } = await import(new URL('router.js', STATIC));
+  assert.equal(DEFAULT_VIEW, 'runs');
   assert.equal(sectionFor(DEFAULT_VIEW, EVERY_VIEW).views[0], DEFAULT_VIEW);
 });
 
 test('tabs show only on a section page with more than one allowed view', () => {
   assert.equal(tabsFor('run', EVERY_VIEW), null);
-  assert.equal(tabsFor('webhooks', EVERY_VIEW), null);
-  assert.equal(tabsFor('runs', ['runs', 'gates']), null);
+  assert.equal(tabsFor('webhooks', ['webhooks', 'runs']), null);
+  assert.equal(tabsFor('runs', ['runs', 'webhooks']), null);
   assert.deepEqual(tabsFor('runs', EVERY_VIEW), [
     { view: 'runs', label: 'Runs', current: true },
     { view: 'subjects', label: 'Pull requests', current: false },
     { view: 'trends', label: 'Trends', current: false },
+    { view: 'overview', label: 'Overview', current: false },
+    { view: 'gates', label: 'Waiting for you', current: false },
   ]);
 });

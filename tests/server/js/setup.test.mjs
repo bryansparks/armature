@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 const STATIC = new URL('../../../armature/server/static/', import.meta.url);
 const { connectionValues, parseOutputs } = await import(new URL('awsoutputs.js', STATIC));
-const { awsValues, modelRequests, presetTypeBody, reachable, runnerCommand, serverAddress, setupProgress, showBanner, STEPS, TYPE_PRESETS, webhookBody } = await import(new URL('views/setup.js', STATIC));
+const { awsValues, modelRequests, presetTypeBody, reachable, runnerCommand, serverAddress, setupProgress, STEPS, TYPE_PRESETS, webhookBody } = await import(new URL('views/setup.js', STATIC));
 const { githubConnections, parseRepo, projectBody } = await import(new URL('views/projects.js', STATIC));
 const { connectionBody } = await import(new URL('views/aws.js', STATIC));
 
@@ -66,8 +66,6 @@ test('setupProgress counts what exists, and skipped steps settle without countin
   assert.equal(finished.count, 8);
   assert.equal(finished.complete, true);
   assert.equal(setupProgress({ ...empty, skipped: ['models', 'aws', 'runners', 'connections', 'repos', 'webhooks'] }).complete, true);
-  assert.equal(showBanner(empty), true);
-  assert.equal(showBanner({ ...empty, dismissed: true }), false);
 });
 
 test('modelRequests saves the key as a team secret, then a provider whose default alias is the model', () => {
@@ -129,7 +127,7 @@ test('loadSnapshot reads the first team’s models, connections, projects, and w
   const { loadSnapshot } = await import(new URL('views/setup.js', STATIC));
   const replies = {
     '/api/teams': { teams: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] },
-    '/api/settings': { settings: [{ key: 'setup.skipped', value: ['aws'], scope: '*' }, { key: 'setup.dismissed', value: true, scope: 'a' }] },
+    '/api/settings': { settings: [{ key: 'setup.skipped', value: ['models'], scope: 'a' }, { key: 'setup.skipped', value: ['aws'], scope: '*' }] },
     '/api/aws': { connection: { state: 'ok' }, types: [] },
     '/api/runners': { runners: [{ name: 'box', online: true }] },
     '/api/teams/b/providers': { providers: [{ kind: 'anthropic' }] },
@@ -147,7 +145,6 @@ test('loadSnapshot reads the first team’s models, connections, projects, and w
     const snapshot = await loadSnapshot('b');
     assert.equal(snapshot.team.id, 'b');
     assert.deepEqual(snapshot.skipped, ['aws']);
-    assert.equal(snapshot.dismissed, false);
     assert.deepEqual([...setupProgress(snapshot).done], ['database', 'admin', 'models', 'aws', 'runners', 'repos']);
     assert.deepEqual(asked.map(([, path]) => path).sort(), Object.keys(replies).sort());
     assert.ok(asked.every(([method]) => method === 'GET'));

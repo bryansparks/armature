@@ -21,13 +21,13 @@ from armature.server.db.schema import (
 )
 from armature.server.locations import backfill
 
-M1 = {"kind": "local", "label": "M1 (local)", "chip": "Apple M1"}
+M1 = {"kind": "local", "label": "Local", "chip": "Apple M1"}
 
 
 def test_a_location_is_rebuilt_from_known_fields_with_the_servers_label():
     assert location.parse({"kind": "local", "chip": "Apple M2 Max", "label": "spoofed", "extra": 1}) == {
-        "kind": "local", "label": "M2 Max (local)", "chip": "Apple M2 Max"}
-    assert location.parse({"kind": "local", "machine": "x86_64"})["label"] == "x86_64 (local)"
+        "kind": "local", "label": "Local", "chip": "Apple M2 Max"}
+    assert location.parse({"kind": "local", "machine": "x86_64"})["label"] == "Local"
     assert location.parse({"kind": "local"})["label"] == "Local"
     assert location.parse({"kind": "aws-mac", "instance": "i-0\n1"}) == {"kind": "aws-mac", "label": "AWS macOS",
                                                                           "instance": "i-01"}
@@ -38,12 +38,12 @@ def test_a_location_is_rebuilt_from_known_fields_with_the_servers_label():
 def test_this_machine_never_names_its_host():
     assert "host" not in location.this_machine()
     assert location.parse({"kind": "local", "chip": "Apple M1", "host": "stephans-laptop"}) == {
-        "kind": "local", "label": "M1 (local)", "chip": "Apple M1"}
+        "kind": "local", "label": "Local", "chip": "Apple M1"}
 
 
 def test_a_same_user_runner_says_so_in_its_label():
     assert location.parse({"kind": "local", "chip": "Apple M1", "same_user": True}, trusted=True) == {
-        "kind": "local", "label": "M1 (local, same user)", "chip": "Apple M1", "same_user": True}
+        "kind": "local", "label": "Local (same user)", "chip": "Apple M1", "same_user": True}
     assert location.parse({"kind": "local", "chip": "Apple M1", "same_user": True}) == M1
     assert location.parse({"kind": "local", "same_user": "yes"}, trusted=True) == {"kind": "local", "label": "Local"}
     assert location.parse({"kind": "aws-mac", "same_user": True}, trusted=True) == {"kind": "aws-mac",
@@ -165,7 +165,7 @@ def test_a_remote_location_keeps_its_own_label_and_same_user(monkeypatch):
     assert location.make(location.REMOTE, "x" * 500)["label"] == "x" * location.FIELD_MAX
     assert location.make(location.REMOTE, 7)["label"] == "Remote"
     assert location.make(location.AWS_LINUX, "Mine")["label"] == "AWS Linux"
-    assert location.make(location.LOCAL, "Mine", chip="Apple M1")["label"] == "M1 (local)"
+    assert location.make(location.LOCAL, "Mine", chip="Apple M1")["label"] == "Local"
     monkeypatch.setenv(location.LOCATION_KIND_ENV, "remote")
     monkeypatch.setenv(location.LOCATION_LABEL_ENV, "Container Cloud " + "y" * 500)
     here = location.this_machine(same_user=True)

@@ -68,5 +68,5 @@ export function actionsBar(runId) {
     }));
   };
 
-  return { node, refresh };
+  return { node, buttons, result, refresh };
 }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import random
 import time
@@ -12,11 +13,11 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, or_, select
 
-from armature.server import display, rbac, reruns, threads
+from armature.server import defs, display, rbac, reruns, threads
 from armature.server.app.deps import Granted, by_run, require, server, signed_in
 from armature.server.app.http import ApiError
 from armature.server.auth import Session, load_session
-from armature.server.db.schema import findings, jobs, run_artifacts, run_steps, runs
+from armature.server.db.schema import findings, jobs, llm_calls, run_artifacts, run_steps, runs
 from armature.server.ingest import TRUNCATED, list_row, load_summary
 from armature.server.live import (
     Message,
@@ -26,6 +27,8 @@ from armature.server.live import (
     runs_key,
     summary_message,
 )
+from armature.server.summary import describe_workflow
+from armature.spec.describe import graph_of
 
 router = APIRouter()
 
@@ -35,6 +38,7 @@ HEARTBEAT_S = 15.0
 STREAM_LIFETIME_S = 600.0
 FINDINGS_LIMIT = 200
 COALESCE_S = 0.15
+FIRST_EVENTS = 10
 RETRY_MS = 3000
 RETRY_JITTER_MS = 2000
 RECONNECT = "event: reconnect\ndata: {}\n\n"
@@ -45,36 +49,95 @@ def _live(request: Request):
     return request.app.state.live
 
 
-def _step(row: Any, show_cost: bool) -> dict[str, Any]:
+MODEL_FIELDS = ("model", "provider", "alias", "tier", "requested_effort", "reported_effort")
+
+
+def _step(row: Any, show_cost: bool, models: dict[str, dict[str, Any]]) -> dict[str, Any]:
     return {"step_key": row.step_key, "step_id": row.step_id, "status": row.status, "started_at": row.started_at,
             "finished_at": row.finished_at,
             "cost_usd": float(row.cost_usd) if row.cost_usd is not None and show_cost else None,
-            "error": row.error, "parent_step": row.parent_step}
+            "error": row.error, "parent_step": row.parent_step,
+            **models.get(row.step_key, dict.fromkeys(MODEL_FIELDS))}
+
+
+def step_models(conn: Any, run_id: str) -> dict[str, dict[str, Any]]:
+    """Each step's model, provider, alias, tier, and effort, from its latest call."""
+    rows = conn.execute(select(llm_calls.c.step_key, llm_calls.c.model_id, llm_calls.c.provider, llm_calls.c.alias,
+                               llm_calls.c.tier, llm_calls.c.requested_effort, llm_calls.c.reported_effort)
+                        .where(llm_calls.c.run_id == run_id, llm_calls.c.step_key.is_not(None))
+                        .order_by(llm_calls.c.seq))
+    return {row.step_key: {"model": row.model_id, "provider": row.provider, "alias": row.alias, "tier": row.tier,
+                           "requested_effort": row.requested_effort, "reported_effort": row.reported_effort}
+            for row in rows}
+
+
+def _pinned_graph(conn: Any, pinned: Any) -> dict[str, Any] | None:
+    """The stage graph of the workflow version the run ran, or None when it names none or it reads as no steps."""
+    if pinned is None or pinned.workflow_id is None or pinned.workflow_version is None:
+        return None
+    body = defs.body_of(conn, defs.WORKFLOW, pinned.workflow_id, pinned.workflow_version)
+    return _described(body) if body is not None else None
+
+
+# Versions never change, so a body always describes the same way.
+@functools.lru_cache(maxsize=64)
+def _described(body: str) -> dict[str, Any] | None:
+    described = describe_workflow(body)
+    if described["error"] or not described["steps"]:
+        return None
+    return graph_of(described["steps"], described["post_run"])
+
+
+def _started(payload: Any) -> dict[str, Any] | None:
+    """The graph a run_start payload carries, kept to ids and string ``after`` lists, or None when it has none whole."""
+    graph = payload.get("graph") if isinstance(payload, dict) and payload.get("truncated") is not True else None
+    if not isinstance(graph, dict):
+        return None
+
+    def steps(items: Any) -> list[dict[str, Any]]:
+        found = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+                after = item.get("after") if isinstance(item.get("after"), list) else []
+                found.append({"id": item["id"], "after": [other for other in after if isinstance(other, str)]})
+        return found
+
+    found = steps(graph.get("steps"))
+    return {"steps": found, "post_run": steps(graph.get("post_run"))} if found else None
 
 
 @router.get("/api/runs/{run_id}")
-async def get_run(run_id: str, request: Request,
+async def get_run(run_id: str, request: Request, graph: bool = Query(False),
                   granted: Granted = Depends(require("viewer", by_run()))) -> dict[str, Any]:
-    def read() -> tuple[dict[str, Any] | None, list[Any], Any, bool, dict[str, Any] | None, dict[str, Any]]:
+    """The run, its steps, and its job. With ``graph``, also its stage graph: the pinned version's, else run_start's."""
+    def read() -> tuple[dict[str, Any] | None, list[Any], Any, bool, dict[str, Any] | None, dict[str, Any],
+                        dict[str, dict[str, Any]], dict[str, Any] | None]:
         with server(request).engine.connect() as conn:
             rerun = {"can_rerun": rbac.at_least(granted.role, "contributor") and reruns.allowed(conn, run_id),
                      "rerun": reruns.latest(conn, run_id)}
             steps = conn.execute(select(run_steps).where(run_steps.c.run_id == run_id)
                                  .order_by(run_steps.c.started_at, run_steps.c.step_key)).all()
-            trigger_ref = conn.execute(select(runs.c.trigger_ref).where(runs.c.id == run_id)).scalar()
+            models = step_models(conn, run_id)
+            pinned = conn.execute(select(runs.c.trigger_ref, runs.c.workflow_id, runs.c.workflow_version)
+                                  .where(runs.c.id == run_id)).first()
+            trigger_ref = pinned.trigger_ref if pinned else None
             job = conn.execute(select(jobs.c.id, jobs.c.status, jobs.c.cancel_requested_at)
                                .where(jobs.c.run_id == run_id).order_by(jobs.c.created_at.desc(), jobs.c.id)).first()
             return (load_summary(conn, run_id), steps, trigger_ref, display.load(conn)["show_cost"],
-                    dict(job._mapping) if job else None, rerun)
+                    dict(job._mapping) if job else None, rerun, models, _pinned_graph(conn, pinned) if graph else None)
 
-    stored, steps, trigger_ref, show_cost, job, rerun = await asyncio.to_thread(read)
+    stored, steps, trigger_ref, show_cost, job, rerun, models, stages = await asyncio.to_thread(read)
     hub = _live(request)
+    if graph and stages is None:
+        first = await hub.events_after(run_id, 0, FIRST_EVENTS)
+        stages = next((_started(event["payload"]) for event in first if event["kind"] == "run_start"), None)
     summary = hub.summary(run_id) or stored
     dry_run = isinstance(trigger_ref, dict) and trigger_ref.get("dry_run") is True
     cost = summary["cost_usd"] if show_cost else None
-    return {"run": {**summary, "cost_usd": cost, "last_seq": await hub.last_seq(run_id), "dry_run": dry_run,
-                    "links": threads.links(summary.get("subject"), summary.get("summary")), **rerun},
-            "steps": [_step(r, show_cost) for r in steps], "job": job}
+    detail = {"run": {**summary, "cost_usd": cost, "last_seq": await hub.last_seq(run_id), "dry_run": dry_run,
+                      "links": threads.links(summary.get("subject"), summary.get("summary")), **rerun},
+              "steps": [_step(r, show_cost, models) for r in steps], "job": job}
+    return {**detail, "graph": stages} if graph else detail
 
 
 @router.get("/api/runs/{run_id}/events")

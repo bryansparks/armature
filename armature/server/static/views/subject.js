@@ -288,9 +288,9 @@ async function detailPage(root, subject, signal, redraws = { count: 0, last: 0 }
 }
 
 export const subjectHeaders = (showCost) => ['Title', 'Author', 'Status', 'Work', ...(showCost ? [['Cost', 'num']] : []),
-  'Environment', ['Last activity', 'nowrap']];
+  'Ran on', ['Last activity', 'nowrap']];
 
-// One pull request or issue in the list. Environment is where its latest run executed.
+// One pull request or issue in the list. Ran on is where its latest run executed.
 export function subjectCells(row, showCost) {
   return [
     element('div', { class: 'wrap-anywhere' }, link(subjectPageHref(row.subject), row.title || row.subject),

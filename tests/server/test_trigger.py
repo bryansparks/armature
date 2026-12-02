@@ -45,7 +45,7 @@ def test_each_rule_in_order(sqlite_engine):
         cases = {
             _run(conn, world, trigger_kind="webhook",
                  trigger_ref={"webhook_id": world["hook"], "delivery_id": world["delivery"]}):
-                ("repo hooks", "pull_request"),
+                ("repo hooks", "Pull request"),
             _run(conn, world, trigger_kind="webhook", trigger_ref={"webhook_id": world["hook"]}): ("repo hooks", None),
             _run(conn, world, trigger_kind="test", triggered_by=world["user"], actor="ada"): ("ada", "manual"),
             _run(conn, world, trigger_kind="pr", trigger_ref={"repo": "acme/app", "number": 7}, actor="ci-runner"):
@@ -57,11 +57,21 @@ def test_each_rule_in_order(sqlite_engine):
             _run(conn, world, trigger_kind="slack", actor="bea"): ("Slack", "bea"),
             _run(conn, world, trigger_kind="cli", actor="bea"): ("Command line", "bea"),
             _run(conn, world, trigger_kind="dry_run"): ("Test run", None),
+            _run(conn, world, trigger_kind="merged"): ("PR merged", None),
             _run(conn, world, trigger_kind="nightly_sweep", actor="ci-runner"): ("Nightly Sweep", None),
             _run(conn, world): ("Unknown", None),
         }
         described = _describe(conn, list(cases))
     assert {run_id: (t["label"], t["detail"]) for run_id, t in described.items()} == cases
+
+
+def test_a_webhook_named_for_its_service_reads_as_the_service(sqlite_engine):
+    with sqlite_engine.begin() as conn:
+        world = _world(conn)
+        conn.execute(webhooks.update().where(webhooks.c.id == world["hook"]).values(name="github"))
+        run_id = _run(conn, world, trigger_kind="webhook",
+                      trigger_ref={"webhook_id": world["hook"], "delivery_id": world["delivery"]})
+        assert _describe(conn, [run_id])[run_id] == {"label": "GitHub", "detail": "Pull request"}
 
 
 def test_deleted_webhook_reads_as_webhook(sqlite_engine):

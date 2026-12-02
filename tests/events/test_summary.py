@@ -117,7 +117,7 @@ def test_registration_body_drops_bad_values(monkeypatch, subject, ref):
 def test_registration_body_names_this_machine_unless_armature_location_says_otherwise(monkeypatch):
     monkeypatch.setattr(location, "_chip", lambda: "Apple M1")
     monkeypatch.delenv("ARMATURE_LOCATION", raising=False)
-    assert register.registration_body("w", None)["location"]["label"] == "M1 (local)"
+    assert register.registration_body("w", None)["location"]["label"] == "Local"
     monkeypatch.setenv("ARMATURE_LOCATION", '{"kind": "aws-linux", "instance": "i-0abc"}')
     assert register.registration_body("w", None)["location"] == {"kind": "aws-linux", "label": "AWS Linux",
                                                                  "instance": "i-0abc"}

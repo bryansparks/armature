@@ -36,7 +36,7 @@ const { locationChip, locationText, runHeaders } = await import(new URL('views/r
 
 test('locationText shows the server label and Unknown without one', () => {
   assert.equal(locationText({ kind: 'aws-linux', label: 'AWS Linux' }), 'AWS Linux');
-  assert.equal(locationText({ kind: 'local', label: 'M1 (local)' }), 'M1 (local)');
+  assert.equal(locationText({ kind: 'local', label: 'Local' }), 'Local');
   for (const missing of [null, undefined, {}, { label: '' }, { label: 7 }]) assert.equal(locationText(missing), 'Unknown');
 });
 
@@ -50,9 +50,9 @@ test('locationChip names where the run executed and puts the instance in its tit
   assert.equal(unknown.attributes.title, undefined);
 });
 
-test('runHeaders has a Where column after Outcome', () => {
+test('runHeaders has a Ran on column after Outcome', () => {
   const names = runHeaders({}).map((header) => (Array.isArray(header) ? header[0] : header));
-  assert.equal(names[names.indexOf('Outcome') + 1], 'Where');
+  assert.equal(names[names.indexOf('Outcome') + 1], 'Ran on');
 });
 
 test('a remote run reads its runner\'s own label', () => {

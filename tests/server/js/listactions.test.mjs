@@ -76,7 +76,7 @@ test('a run whose cancel was asked for says so instead of offering it again', ()
 });
 
 test('the pull request list shows the author and where the latest run executed', () => {
-  assert.deepEqual(subjectHeaders(false), ['Title', 'Author', 'Status', 'Work', 'Environment', ['Last activity', 'nowrap']]);
+  assert.deepEqual(subjectHeaders(false), ['Title', 'Author', 'Status', 'Work', 'Ran on', ['Last activity', 'nowrap']]);
   const row = { subject: 'acme/app#12', title: 'Fix it', author: 'octocat', status: 'running', runs: 1, reviews: 1, fixes: 0,
     location: { kind: 'aws-linux', label: 'AWS Linux' }, last_activity: null };
   const cells = subjectCells(row, false);
