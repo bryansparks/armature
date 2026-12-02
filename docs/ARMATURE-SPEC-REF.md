@@ -315,6 +315,13 @@ rendered value becomes shell syntax. Read inputs and step outputs from the
 Anything else is the `ADAPTER_CMD_INPUT` validation error. Pack commands are
 exempt.
 
+Every script step also gets `ARMATURE_CONTEXT_FILE`, the path to a private
+temp file holding the same context JSON, removed when the step ends.
+`ARMATURE_CONTEXT` itself is set only when the JSON is 64 KiB or less, and
+`ARMATURE_WITH` over 64 KiB moves to a file named by `ARMATURE_WITH_FILE`,
+because Linux refuses to start a process with one environment string over
+128 KiB. A script that may see a large context reads the file.
+
 Fields: `name`, `type` (`script` | `python`), `cmd` (script) or `fn` (python),
 `args` (static dict merged into context), `timeout`, `parse` (`json` — the
 printed JSON object becomes the stage result; non-object top level or non-zero
@@ -345,12 +352,30 @@ with its parameter schema; `armature pack validate <dir>` checks a pack.
 `with:` (also valid on `call:` stages) is checked against the adapter's
 `params` schema when the workflow is validated and again after it renders,
 and may hold only sandbox-safe template references. Values reach the script
-as `ARMATURE_WITH` and `ARMATURE_CONTEXT["with"]` — never in the command.
+as `ARMATURE_WITH` (or `ARMATURE_WITH_FILE` when over 64 KiB) and
+`ARMATURE_CONTEXT["with"]` — never in the command.
 A `pack/name` adapter no installed pack provides is `UNKNOWN_PACK_ADAPTER`;
 a `with:` that fails the schema (or has no adapter/call to belong to) is
 `INVALID_WITH`, with the field path in the message.
 
 Minimal worked example: `examples/packs/hello/`.
+
+The built-in `workflow` pack chains runs on the server. Both adapters write,
+so a dry run queues nothing.
+
+- `workflow/handoff` queues a run of another stored workflow that this run's
+  project resolves by name, with `with.inputs` checked against that
+  workflow's `contracts.inputs`. The stage must name its target as a literal
+  `with.workflow`, never a template, and a workflow can't hand off to itself.
+- `workflow/again` queues the calling workflow once more, at its current
+  version, as a rerun of this run. It runs under the calling job's
+  concurrency key, so the new run waits for this one to end, and a job with
+  no concurrency key is refused.
+
+A retried step gets back the job its first call queued. A chain of runs
+(the caller's thread, or the runs that queued it when it has no thread) can
+queue at most 20 runs through either adapter in 24 hours. Past that, the
+step fails with a 429 that names the limit.
 
 ---
 
@@ -667,7 +692,7 @@ A `role:` names one role document by its key, never a template. The job's
 bundle carries its text, without front matter, and the session's system prompt
 file opens with it under `# Role`, ahead of the base commit's `CLAUDE.md`. A
 role that no scope has fails the job before it starts, as a missing skill does,
-and only a runner that reads bundle version 4 claims such a job.
+and only a runner that reads bundle version 4 or later claims such a job.
 
 Only `prompt` and `context_files` may hold templates. Inputs never render
 into an `agent:` block at load time, so an input holding `{{ ... }}` renders
@@ -791,8 +816,11 @@ On a server, the job bundle carries each skill's current body and, for each
 model alias, the model id and the provider's credential, for agent steps in
 the workflow and in every workflow it calls. Skills, aliases, and
 `agent.git_hosts` resolve project, then team, then instance, and a trigger
-secret or setting can't replace them. A run from a server fails when a model
-alias isn't in its bundle. Only a local run uses `model:` as a literal model
+secret or setting can't replace them. An alias on an `anthropic` provider
+with an `api_base` runs Claude Code against that gateway, and an alias with
+provider prices is priced from its tokens. See
+[Gateway providers](platform/DESIGN.md#gateway-providers). A run from a server
+fails when a model alias isn't in its bundle. Only a local run uses `model:` as a literal model
 id with the credential variables of its own environment. A workflow with an
 `agent:` step requires the runner capabilities `git` and its harness name.
 

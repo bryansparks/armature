@@ -61,9 +61,11 @@ NONE = "none"
 
 
 def registry() -> dict[str, Tool]:
+    from armature.server.insights import fixes, replay
     from armature.server.tools import (
         context,
         github,
+        handoff,
         jira,
         linear,
         marks,
@@ -99,5 +101,22 @@ def registry() -> dict[str, Tool]:
         "review.record-risk": Tool(NONE, marks.record_risk, reads=True),
         "review.record-post": Tool(NONE, marks.record_post),
         "review.record-mark": Tool(NONE, marks.record_mark),
+        # A branch reviewed before its pull request exists. The server decides the approval and checks it to mark.
+        "review.record-branch-review": Tool(NONE, marks.record_branch_review),
+        "review.record-branch-mark": Tool(NONE, marks.record_branch_mark),
         "review.is-marked": Tool(NONE, marks.is_marked, reads=True),
+        # Queues another stored workflow in the caller's own project, as a trigger would.
+        "workflow.handoff": Tool(NONE, handoff.handoff),
+        # Queues the caller's own workflow again under the caller's concurrency key.
+        "workflow.again": Tool(NONE, handoff.again),
+        # A self-heal run's own proposal: its evidence, its stored patch and that patch's rating, and, once approved,
+        # the patch to apply.
+        "insights.fix-context": Tool(NONE, fixes.context, reads=True),
+        "insights.fix-patch": Tool(NONE, fixes.patch),
+        "insights.fix-risk": Tool(NONE, fixes.rate, reads=True),
+        "insights.fix-apply": Tool(NONE, fixes.apply),
+        "github.delete-branch": Tool("github_app", fixes.delete_branch),
+        # A kimi-evaluate run an admin started: replays of its project's reviews on another model, and their report.
+        "eval.replay-start": Tool(NONE, replay.start),
+        "eval.replay-report": Tool(NONE, replay.report, reads=True),
     }

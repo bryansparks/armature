@@ -335,13 +335,15 @@ def test_sweep_spares_a_run_that_just_spoke(live, world, clock, monkeypatch):
     assert live.hub.lost_after.total_seconds() == 30 * 60
     http = live.client()
     run = register(http, world["key"])
+    live.flush()
     clock.advance(minutes=31)
-    post(http, run["token"], line("progress", None))
 
     async def no_flush():
         return None
 
+    # Stubbed before the post, so the writer's own flush loop can't store the line first.
     monkeypatch.setattr(live.hub.writer, "flush", no_flush)
+    post(http, run["token"], line("progress", None))
     assert live.call(live.hub.sweep()) == [run["run_id"]]
     assert live.hub.summary(run["run_id"])["status"] == "running"
     monkeypatch.undo()
