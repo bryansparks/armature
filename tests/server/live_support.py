@@ -75,6 +75,8 @@ class LiveServer:
 
     def flush(self) -> None:
         self.call(self.hub.writer.flush())
+        # The writer's own loop may hold the batch mid-write, and its one thread runs this after that write.
+        self.call(self.hub.writer.run_in_writer(lambda conn: None))
 
     def client(self, user_id: str | None = None, *, step_up: bool = True, **kwargs) -> httpx.Client:
         cookies = {}
