@@ -1,0 +1,14 @@
+{
+  "name": "linux-broker",
+  "kind": "ec2-linux",
+  "installs": [],
+  "instance_types": ["c6i.xlarge", "c7i.xlarge", "m7i.xlarge", "c7a.xlarge"],
+  "market": "on-demand",
+  "disk_gb": 20,
+  "capabilities": ["aws:linux", "git"],
+  "boot_timeout_s": 600,
+  "job_timeout_s": 3600,
+  "hourly_cost_usd": 0.21,
+  "health_check": {"command": "armature --version"},
+  "enabled": false
+}

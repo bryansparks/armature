@@ -1,8 +1,9 @@
 """AWS environments: the connection, environment types, and one environment per job that needs the source.
 
 A queued job that no online runner can take, and that needs more than
-``llm``, gets an environment of its project's type. The dispatcher moves the
-job to ``provisioning`` and records the environment in one transaction, then
+``llm``, gets an environment of its project's type, or, when it requires
+``eval-arm`` or an ``aws:`` capability, of the enabled type that provides
+everything it requires. The dispatcher moves the job to ``provisioning`` and records the environment in one transaction, then
 asks the provider to launch it. The instance enrolls once with a short-lived
 token, which buys an ephemeral runner key bound to that one job, and the
 runner claims the job like any other. The reaper tears environments down when
@@ -76,6 +77,7 @@ BREAKER_PAUSE = timedelta(minutes=10)
 MAC_MIN_HOLD = timedelta(hours=24)
 DAY = timedelta(hours=24)
 ENROLL_PREFIX = "are_"
+ENV_PREFIX = "aws:"
 LLM = "llm"
 CONNECTION_NAME = "default"
 PROJECT_LIMIT_KEY = "environment.max_concurrent"
@@ -594,9 +596,39 @@ def llm_only(requires: list[str] | None) -> bool:
     return set(requires or ()) <= {LLM}
 
 
-def warnings(conn: Connection, rows: list[Any], now: datetime,
-             reasons: dict[str, str] | None = None) -> dict[str, str]:
-    """Why each queued job is still waiting, for the jobs that won't start without someone acting."""
+def is_arm(requires: list[str] | None) -> bool:
+    """Whether the job is a comparison run, which needs an environment type offering EVAL_ARM."""
+    return worker.EVAL_ARM in (requires or ())
+
+
+def choosing(requires: list[str] | None) -> list[str]:
+    """The requirements that choose a job's environment type over its project's: EVAL_ARM and any ``aws:`` one."""
+    return sorted(c for c in requires or () if c == worker.EVAL_ARM or c.startswith(ENV_PREFIX))
+
+
+def fitting_type(conn: Connection, requires: list[str] | None, preferred: str | None = None) -> Any | None:
+    """The enabled environment type that provides everything a job requires: ``preferred`` when it does, else the
+    first by name."""
+    rows = conn.execute(select(environment_types).where(environment_types.c.enabled.is_(True))
+                        .order_by(environment_types.c.name)).all()
+    fits = [r for r in rows if set(requires or ()) <= set(r.capabilities or [])]
+    return next((r for r in fits if r.id == preferred), fits[0] if fits else None)
+
+
+def unmet(conn: Connection, requires: list[str] | None) -> list[str]:
+    """What the closest enabled type offering a job's ``choosing`` requirements lacks, or those requirements when no
+    enabled type offers them."""
+    chosen = choosing(requires)
+    rows = conn.execute(select(environment_types.c.capabilities).where(environment_types.c.enabled.is_(True))
+                        .order_by(environment_types.c.name)).scalars().all()
+    gaps = [sorted(set(requires or ()) - set(caps or [])) for caps in rows if set(chosen) <= set(caps or [])]
+    return min(gaps, key=len) if gaps else chosen
+
+
+def warnings(conn: Connection, rows: list[Any], now: datetime, reasons: dict[str, str] | None = None,
+             blocked: str | None = None) -> dict[str, str]:
+    """Why each queued job is still waiting, for the jobs that won't start without someone acting. ``blocked`` is why
+    no environment can start at all, for jobs that need one and have no reason of their own."""
     queued = [r for r in rows if r.status == "queued"]
     if not queued:
         return {}
@@ -608,14 +640,17 @@ def warnings(conn: Connection, rows: list[Any], now: datetime,
     out = {}
     for row in queued:
         gated = not taken(row, found, True) and taken(row, found) and worker.pauses(conn, row.id)
-        message = job_warning(row, found, type_of.get(row.project_id), (reasons or {}).get(row.id), gated)
+        chosen = choosing(row.requires)
+        enabled = fitting_type(conn, row.requires) is not None if chosen else type_of.get(row.project_id)
+        missing = unmet(conn, row.requires) if chosen and not enabled else None
+        message = job_warning(row, found, enabled, (reasons or {}).get(row.id), gated, missing, blocked)
         if message:
             out[row.id] = message
     return out
 
 
 def job_warning(job: Any, found: list[Taker], type_enabled: bool | None, reason: str | None = None,
-                gated: bool = False) -> str | None:
+                gated: bool = False, missing: list[str] | None = None, blocked: str | None = None) -> str | None:
     if taken(job, found, gated):
         return None
     if remote_only(job.requires):
@@ -627,8 +662,11 @@ def job_warning(job: Any, found: list[Taker], type_enabled: bool | None, reason:
     if job.project_id is None:
         return "No runner can take this job, and it has no project to start an environment for."
     if not type_enabled:
-        return "Project has no environment type."
-    return reason
+        chosen = missing or choosing(job.requires)
+        return f"No runner or environment type provides {', '.join(chosen)}." if chosen \
+            else "Project has no environment type."
+    # Stubs replays never start an environment, so a broken connection isn't why they wait.
+    return reason or (None if worker.STUBS_CAPABILITY in (job.requires or ()) else blocked)
 
 
 # Guards
@@ -657,6 +695,21 @@ def _project_limit(conn: Connection, team_id: str) -> int | None:
         settings.c.key == PROJECT_LIMIT_KEY, settings.c.scope.in_([team_id, INSTANCE_SCOPE]))).all())
     value = rows.get(team_id, rows.get(INSTANCE_SCOPE))
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def arm_guard(conn: Connection, row: Any, now: datetime) -> str | None:
+    """Why a comparison run must wait when the AWS connection nears its limits, so reviews keep the headroom: one
+    environment short of max_concurrent, or half its daily launches or budget used. None when it may go."""
+    live = conn.execute(select(func.count()).select_from(environments).where(
+        environments.c.connection_id == row.id, environments.c.purpose == "job",
+        environments.c.state.in_(LIVE))).scalar_one()
+    launched = conn.execute(select(func.count()).select_from(environments).where(
+        environments.c.connection_id == row.id, environments.c.requested_at > now - DAY,
+        or_(environments.c.state != "failed", environments.c.provider_id.is_not(None)))).scalar_one()
+    if live >= row.max_concurrent - 1 or launched >= row.max_daily_launches / 2 or (
+            row.daily_budget_usd is not None and _day_spend(conn, row.id, now) >= Decimal(row.daily_budget_usd) / 2):
+        return "A comparison run waits while AWS is near its limits, so reviews keep the room."
+    return None
 
 
 def guard(conn: Connection, row: Any, job: Any, now: datetime) -> str | None:
@@ -778,7 +831,14 @@ class EnvironmentService:
             now = self._clock()
             with self.engine.connect() as conn:
                 row = connection(conn)
-            provisioner = self.provisioner(row)
+            try:
+                provisioner = self.provisioner(row)
+            except Exception as exc:
+                # Expired SSO credentials land here. The cache stays unset, so the next tick tries again.
+                log.exception("opening the AWS connection failed")
+                self.message = f"The AWS connection can't be opened ({type(exc).__name__}). Sign in again and verify it."
+                self.reasons = {}
+                return
             if provisioner is None:
                 self.message = provider_loader.NOT_CONFIGURED if row is None or row.state != "ok" \
                     else provider_loader.NO_EXTRA
@@ -806,8 +866,14 @@ class EnvironmentService:
             found = takers(conn, now) if queued else []
         reasons: dict[str, str] = {}
         launched = 0
+        # Comparison runs yield: they go after reviews, and wait while any review waits for capacity.
+        queued = sorted(queued, key=lambda j: is_arm(j.requires))
+        waiting = False
         for job in queued:
-            if llm_only(job.requires) or remote_only(job.requires):
+            arm = is_arm(job.requires)
+            chosen = choosing(job.requires)
+            # A replay needs a runner that reads stubs.json, which no environment says it does.
+            if llm_only(job.requires) or remote_only(job.requires) or worker.STUBS_CAPABILITY in (job.requires or ()):
                 continue
             if taken(job, found, gated=True):
                 continue
@@ -819,8 +885,15 @@ class EnvironmentService:
                 reasons[job.id] = "Waiting to retry after AWS had no capacity."
                 continue
             with self.engine.connect() as conn:
-                kind = None if job.environment_type_id is None else conn.execute(
-                    select(environment_types).where(environment_types.c.id == job.environment_type_id)).first()
+                if chosen:
+                    kind = fitting_type(conn, job.requires, job.environment_type_id)
+                    missing = unmet(conn, job.requires) if kind is None else []
+                else:
+                    kind = None if job.environment_type_id is None else conn.execute(
+                        select(environment_types).where(environment_types.c.id == job.environment_type_id)).first()
+            if chosen and kind is None:
+                self._fail_job(job.id, f"No environment type provides {', '.join(missing)}.", now)
+                continue
             if kind is None or not kind.enabled:
                 continue
             missing = sorted(set(job.requires or ()) - set(kind.capabilities or []))
@@ -830,10 +903,14 @@ class EnvironmentService:
             if self.paused_until is not None and now < self.paused_until:
                 reasons[job.id] = "Launches are paused after repeated AWS failures."
                 continue
+            if arm and waiting:
+                reasons[job.id] = "A comparison run waits while reviews wait for an environment."
+                continue
             with self.engine.connect() as conn:
-                reason = guard(conn, row, job, now)
+                reason = guard(conn, row, job, now) or (arm_guard(conn, row, now) if arm else None)
             if reason:
                 reasons[job.id] = reason
+                waiting = waiting or not arm
                 continue
             env_id = self.claim(row, kind, job, now)
             if env_id is None:

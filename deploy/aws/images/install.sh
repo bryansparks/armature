@@ -129,10 +129,12 @@ while IFS= read -r -u 3 entry; do
   i=$(( i + 1 ))
 done 3< <(jq -c '.[]' "$list")
 
-# Merge into the manifest, so the base and type lists both show in the image.
+# Merge into the manifest, so the base and type lists both show in the image. A presigned URL's query is a
+# credential, so it never reaches the manifest.
 if [ -f "$manifest" ]; then
-  jq -s '.[1] + .[0] | map({name, version, url, sha256}) | unique_by(.name)' "$manifest" "$list" > "$tmp/manifest"
+  jq -s '.[1] + .[0] | map({name, version, url: (.url | sub("[?].*$"; "")), sha256}) | unique_by(.name)' \
+    "$manifest" "$list" > "$tmp/manifest"
 else
-  jq 'map({name, version, url, sha256})' "$list" > "$tmp/manifest"
+  jq 'map({name, version, url: (.url | sub("[?].*$"; "")), sha256})' "$list" > "$tmp/manifest"
 fi
 install -m 0644 "$tmp/manifest" "$manifest"

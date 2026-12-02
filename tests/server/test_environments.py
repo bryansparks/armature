@@ -932,3 +932,274 @@ def test_a_gated_job_counts_only_runners_that_pause(sqlite_engine, keyring, worl
     _online_runner(sqlite_engine, clock, world, offers=["remote:a"])
     with sqlite_engine.connect() as conn:
         assert environments.warnings(conn, conn.execute(select(jobs)).all(), clock()) == {}
+
+
+# Comparison runs
+
+def _arm_type(engine, clock, name="eval", capabilities=("git", "platform:android", "eval-arm")):
+    kind = new_id()
+    with engine.begin() as conn:
+        conn.execute(insert(environment_types).values(
+            id=kind, name=name, kind="ec2-linux", image="ami-0123456789abcdef0", instance_types=["m6i.large"],
+            market="spot-then-on-demand", capabilities=list(capabilities), job_timeout_s=3600, hourly_cost_usd=1,
+            enabled=True, created_at=clock(), updated_at=clock()))
+    return kind
+
+
+def test_a_comparison_run_launches_in_the_type_that_provides_eval_arm(sqlite_engine, service, fake, world, clock):
+    _arm_type(sqlite_engine, clock, name="b-eval", capabilities=("git",))
+    kind = _arm_type(sqlite_engine, clock)
+    job_id = _job(sqlite_engine, clock, world, requires=["git", "platform:android", "eval-arm"])
+    service.tick()
+    (env,) = _envs(sqlite_engine, job_id)
+    assert env.type_id == kind and _row(sqlite_engine, jobs, job_id).status == "provisioning"
+    assert "eval-arm" in fake.specs[env.id].user_data
+
+
+def test_a_comparison_run_with_no_type_offering_eval_arm_fails_saying_why(sqlite_engine, keyring, service, fake,
+                                                                         world, clock):
+    job_id = _job(sqlite_engine, clock, world, requires=["git", "eval-arm"])
+    with sqlite_engine.connect() as conn:
+        row = conn.execute(select(jobs).where(jobs.c.id == job_id)).one()
+        assert environments.warnings(conn, [row], clock()) == {
+            job_id: "No runner or environment type provides eval-arm."}
+    service.tick()
+    job = _row(sqlite_engine, jobs, job_id)
+    assert (job.status, job.error) == ("failed", "No environment type provides eval-arm.") and fake.calls == []
+
+
+@pytest.mark.parametrize("near", ["concurrent", "launches", "spend"])
+def test_comparison_runs_hold_while_aws_nears_its_caps(sqlite_engine, service, fake, world, clock, near):
+    _arm_type(sqlite_engine, clock)
+    if near == "concurrent":
+        _connection(sqlite_engine, max_concurrent=2)
+        _job(sqlite_engine, clock, world)
+    elif near == "launches":
+        _connection(sqlite_engine, max_daily_launches=2)
+        _job(sqlite_engine, clock, world)
+    else:
+        _connection(sqlite_engine, daily_budget_usd=2)
+        _job(sqlite_engine, clock, world)
+    service.tick()
+    if near == "spend":
+        clock.advance(hours=1)
+    arm = _job(sqlite_engine, clock, world, requires=["git", "platform:android", "eval-arm"])
+    service.tick()
+    assert _row(sqlite_engine, jobs, arm).status == "queued"
+    assert service.reasons[arm] == "A comparison run waits while AWS is near its limits, so reviews keep the room."
+
+
+def test_comparison_runs_yield_to_reviews_waiting_for_capacity(sqlite_engine, service, fake, world, clock):
+    _arm_type(sqlite_engine, clock)
+    _connection(sqlite_engine, max_concurrent=1)
+    arm = _job(sqlite_engine, clock, world, requires=["git", "platform:android", "eval-arm"], age=60)
+    review = _job(sqlite_engine, clock, world)
+    service.tick()
+    assert [e.job_id for e in _envs(sqlite_engine)] == [review]
+    assert _row(sqlite_engine, jobs, arm).status == "queued"
+    second = _job(sqlite_engine, clock, world)
+    service.tick()
+    assert service.reasons[second].startswith("1 environments are running")
+    assert service.reasons[arm] == "A comparison run waits while reviews wait for an environment."
+
+
+def test_a_replay_waits_for_a_runner_and_never_starts_or_fails_an_environment(sqlite_engine, service, fake, world,
+                                                                              clock):
+    _arm_type(sqlite_engine, clock, capabilities=("git", "eval-arm", "stubs:v5"))
+    job_id = _job(sqlite_engine, clock, world, requires=["git", "eval-arm", "stubs:v5"])
+    service.tick()
+    assert _row(sqlite_engine, jobs, job_id).status == "queued" and _envs(sqlite_engine, job_id) == []
+    assert fake.calls == []
+
+
+# Types chosen by requires
+
+M1_LOCAL = ["calls:v2", "claude-code", "eval-arm", "git", "llm", "platform:android", "platform:ios", "platform:node",
+            "roles:v4", "stubs:v5"]
+GATED_AWS = "name: build\nrequires: [aws:linux]\nstages:\n  - id: approve\n    gate: human\n"
+
+
+def test_an_aws_capability_chooses_its_type_whatever_the_project_has(sqlite_engine, service, fake, world, clock):
+    linux = _arm_type(sqlite_engine, clock, name="linux", capabilities=("aws:linux", "git"))
+    typed = _job(sqlite_engine, clock, world, requires=["aws:linux"])
+    bare = _job(sqlite_engine, clock, world, project="bare", requires=["aws:linux"])
+    android = _job(sqlite_engine, clock, world)
+    service.tick()
+    kinds = {e.job_id: e.type_id for e in _envs(sqlite_engine)}
+    assert kinds == {typed: linux, bare: linux, android: world["type"]}
+    env = _envs(sqlite_engine, typed)[0]
+    assert "--capability aws:linux" in fake.specs[env.id].user_data
+
+
+def test_neither_m1_local_nor_the_server_worker_takes_an_aws_job(sqlite_engine, keyring, service, fake, world, clock):
+    from armature.server import worker
+    from armature.server.config import ServerConfig
+
+    _arm_type(sqlite_engine, clock, name="linux", capabilities=("aws:linux",))
+    _online_runner(sqlite_engine, clock, world, offers=M1_LOCAL)
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(settings).where(settings.c.key == "worker.enabled").values(value=True))
+        conn.execute(insert(settings).values(team_id=None, key="worker.capabilities", value=M1_LOCAL))
+    job_id = _job(sqlite_engine, clock, world, requires=["aws:linux"])
+    embedded = worker.Worker(sqlite_engine, keyring, ServerConfig(database_url=str(sqlite_engine.url)), None,
+                             clock=clock)
+    assert embedded.claim(clock()) is None
+    with sqlite_engine.connect() as conn:
+        job = conn.execute(select(jobs).where(jobs.c.id == job_id)).one()
+        assert len(environments.takers(conn, clock())) == 2
+        assert not environments.taken(job, environments.takers(conn, clock()), gated=True)
+    service.tick()
+    assert [e.job_id for e in _envs(sqlite_engine)] == [job_id]
+
+
+def test_an_aws_job_no_enabled_type_provides_says_why_then_fails(sqlite_engine, keyring, service, fake, world, clock):
+    off = _arm_type(sqlite_engine, clock, name="linux", capabilities=("aws:linux",))
+    with sqlite_engine.begin() as conn:
+        conn.execute(update(environment_types).where(environment_types.c.id == off).values(enabled=False))
+    job_id = _job(sqlite_engine, clock, world, requires=["aws:linux"])
+    assert _warnings(sqlite_engine, keyring, clock)[job_id] == "No runner or environment type provides aws:linux."
+    service.tick()
+    job = _row(sqlite_engine, jobs, job_id)
+    assert (job.status, job.error) == ("failed", "No environment type provides aws:linux.") and fake.calls == []
+
+
+def test_a_gated_aws_job_ends_its_environment_at_the_gate_and_resumes_in_a_new_one(sqlite_engine, keyring, service,
+                                                                                   fake, world, clock):
+    from armature.events.sign import sign_engine
+    from armature.nodes.gate import gate_digest
+    from armature.server import gates, worker
+    from armature.server.db.schema import gates as gate_rows
+    from armature.server.db.schema import run_events
+
+    linux = _arm_type(sqlite_engine, clock, name="linux", capabilities=("aws:linux", "git"))
+    with sqlite_engine.begin() as conn:
+        defs._add_version(conn, defs.WORKFLOW, world["workflow"], 2, GATED_AWS, "gate", None, clock())
+        conn.execute(update(defs.WORKFLOW.table).where(defs.WORKFLOW.table.c.id == world["workflow"])
+                     .values(current_version=2))
+        job_id = worker.queue_job(conn, team_id=world["team"], project_id=world["project"],
+                                  workflow_id=world["workflow"], inputs={}, now=clock() - timedelta(seconds=30))
+    service.tick()
+    (first,) = _envs(sqlite_engine, job_id)
+    assert first.type_id == linux and _row(sqlite_engine, jobs, job_id).requires == ["aws:linux"]
+
+    client = make_client(sqlite_engine, keyring, clock)
+    key = fake.boot(client, first.id, ["aws:linux", "git"])
+    auth = {"Authorization": f"Bearer {key}"}
+    runner_id = client.post("/api/runner/hello", json={"name": f"env-{first.id[:8]}"}, headers=auth).json()["runner_id"]
+    claimed = client.post("/api/runner/claim", json={"runner_id": runner_id, "bundle_version": worker.BUNDLE_VERSION},
+                          headers=auth)
+    assert claimed.status_code == 200 and claimed.json()["job"]["job_id"] == job_id
+    run_id = claimed.json()["job"]["run_id"]
+    request = {"step_id": "approve", "key": "approve", "present": "Open it?", "checkpoint": {}}
+    signed = {"kind": "run_suspend", "run_id": run_id, "step_id": "approve", "key": "approve",
+              "digest": gate_digest(request), "ts": clock().isoformat()}
+    with sqlite_engine.begin() as conn:
+        conn.execute(insert(run_events).values(run_id=run_id, seq=1, ts=clock(), kind="run_suspend", payload={
+            **{k: v for k, v in signed.items() if k not in ("kind", "run_id")},
+            "sig": sign_engine(runners.engine_key(keyring, run_id), signed)}))
+    finished = client.post(f"/api/runner/jobs/{job_id}/finish", json={"status": "suspended", "gate": request},
+                           headers=auth)
+    assert finished.json() == {"status": "suspended"}
+
+    service.tick()
+    first = _row(sqlite_engine, environments_table, first.id)
+    assert first.state == "terminated" and first.provider_id in fake.terminated
+    assert _row(sqlite_engine, runner_keys, first.runner_key_id).revoked_at is not None
+
+    admin, _ = add_user(sqlite_engine, keyring, clock, "lead", is_admin=True)
+    with sqlite_engine.begin() as conn:
+        gate = conn.execute(select(gate_rows).where(gate_rows.c.run_id == run_id)).one()
+        gates.decide(conn, gate_id=gate.id, approved=True, nonce=gate.nonce, actor_id=admin, via="web", note=None,
+                     now=clock())
+        resume = conn.execute(select(gate_rows.c.resume_job_id).where(gate_rows.c.id == gate.id)).scalar()
+    resumed = _row(sqlite_engine, jobs, resume)
+    assert (resumed.status, resumed.requires, resumed.run_id) == ("queued", ["aws:linux"], run_id)
+    clock.advance(seconds=11)
+    service.tick()
+    (second,) = _envs(sqlite_engine, resume)
+    assert second.id != first.id and second.type_id == linux and second.state == "booting"
+    assert _row(sqlite_engine, jobs, resume).claimed_by == f"env:{second.id}"
+
+
+def test_an_aws_job_names_what_the_type_offering_its_capability_lacks(sqlite_engine, keyring, service, fake, world,
+                                                                      clock):
+    _arm_type(sqlite_engine, clock, name="linux", capabilities=("aws:linux",))
+    job_id = _job(sqlite_engine, clock, world, requires=["aws:linux", "calls:v2", "git"])
+    assert _warnings(sqlite_engine, keyring, clock)[job_id] == "No runner or environment type provides calls:v2, git."
+    service.tick()
+    job = _row(sqlite_engine, jobs, job_id)
+    assert (job.status, job.error) == ("failed", "No environment type provides calls:v2, git.") and fake.calls == []
+
+
+def test_a_connection_that_cant_open_says_why_and_recovers_on_the_next_tick(sqlite_engine, keyring, fake, world,
+                                                                            clock):
+    admin, _ = add_user(sqlite_engine, keyring, clock, "root", is_admin=True)
+    client = make_client(sqlite_engine, keyring, clock)
+    client.headers.update(mutation(sign_in_as(client, sqlite_engine, keyring, clock, admin)))
+    service = client.app.state.environments
+    service._clock = clock
+
+    def expired(*_):
+        raise RuntimeError("Token has expired and refresh failed")
+
+    service.loader = expired
+    job_id = _job(sqlite_engine, clock, world)
+    service.tick()
+    message = "The AWS connection can't be opened (RuntimeError). Sign in again and verify it."
+    assert service.message == message and _envs(sqlite_engine) == []
+    listed = {j["id"]: j["warning"] for j in client.get("/api/jobs").json()["jobs"]}
+    assert listed[job_id] == message
+    service.loader = lambda *_: fake
+    service.tick()
+    assert service.message is None and [e.job_id for e in _envs(sqlite_engine)] == [job_id]
+
+
+# The linux-broker type in deploy/aws/images/linux-broker, and the bug workflows it runs, with requires added.
+
+BUG_APPROVE = """name: bug-approve
+requires: [aws:linux]
+stages:
+- {id: approve, gate: human, approval: {min_role: project_lead}, depends_on: []}
+- {id: note, adapter: jira/comment, depends_on: [approve]}
+- {id: fix_ios, adapter: jira/comment, depends_on: [note]}
+- {id: fix_android, adapter: jira/comment, depends_on: [note]}
+- {id: fix_api, adapter: jira/comment, depends_on: [note]}
+- {id: progress, adapter: jira/transition, depends_on: [fix_ios, fix_android, fix_api]}
+"""
+BUG_FIX_OPEN = """name: bug-fix-open
+requires: [aws:linux]
+stages:
+- {id: risk, adapter: review/risk, depends_on: []}
+- {id: approval, gate: human, approval: {min_role: project_lead}, depends_on: [risk]}
+- {id: open, adapter: github/open-pr, depends_on: [approval]}
+- {id: is_marked, adapter: review/is-marked, depends_on: [open]}
+"""
+BUG_FIX_OPEN_ANDROID = BUG_FIX_OPEN + "- {id: post, adapter: github/post-review, depends_on: [is_marked]}\n"
+BUG_FIX_OPEN_API = BUG_FIX_OPEN + ("- {id: ops_mark, adapter: ops-queue/mark-pr, depends_on: [is_marked]}\n"
+                                   "- {id: post, adapter: github/post-review, depends_on: [ops_mark]}\n")
+
+
+@pytest.mark.parametrize("body", [BUG_APPROVE, BUG_FIX_OPEN_ANDROID, BUG_FIX_OPEN_API],
+                         ids=["bug-approve", "bug-fix-open-android", "bug-fix-open-api"])
+def test_the_bug_workflows_fit_the_linux_broker_type_and_its_runner_offers_it(sqlite_engine, service, fake, world,
+                                                                             clock, body):
+    from pathlib import Path
+
+    from armature.server import worker
+
+    definition = json.loads((Path(__file__).resolve().parents[2] / "deploy" / "aws" / "images" / "linux-broker"
+                             / "type.json").read_text(encoding="utf-8"))
+    kind = _arm_type(sqlite_engine, clock, name=definition["name"], capabilities=definition["capabilities"])
+    with sqlite_engine.begin() as conn:
+        defs._add_version(conn, defs.WORKFLOW, world["workflow"], 2, body, "aws", None, clock())
+        conn.execute(update(defs.WORKFLOW.table).where(defs.WORKFLOW.table.c.id == world["workflow"])
+                     .values(current_version=2))
+        job_id = worker.queue_job(conn, team_id=world["team"], project_id=world["bare"], workflow_id=world["workflow"],
+                                  inputs={}, now=clock() - timedelta(seconds=30))
+    requires = _row(sqlite_engine, jobs, job_id).requires
+    assert set(requires) <= set(definition["capabilities"]) and "aws:linux" in requires
+    service.tick()
+    (env,) = _envs(sqlite_engine, job_id)
+    assert env.type_id == kind
+    for capability in definition["capabilities"]:
+        assert f"--capability {capability}" in fake.specs[env.id].user_data

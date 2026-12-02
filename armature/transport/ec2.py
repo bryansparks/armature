@@ -228,19 +228,26 @@ class Ec2Provisioner:
     def _run_params(self, spec: LaunchSpec, market: str, subnet: str, instance_type: str,
                     token: str) -> dict[str, Any]:
         tags = {**spec.tags, **self.ownership, ENV_TAG: spec.env_id, "Name": spec.name}
-        nic: dict[str, Any] = {"DeviceIndex": 0, "SubnetId": subnet, "AssociatePublicIpAddress": False,
-                               "DeleteOnTermination": True}
-        if spec.security_group_id:
-            nic["Groups"] = [spec.security_group_id]
         params: dict[str, Any] = {
             "ImageId": spec.image, "InstanceType": instance_type, "MinCount": 1, "MaxCount": 1,
-            "ClientToken": token, "UserData": spec.user_data, "NetworkInterfaces": [nic],
+            "ClientToken": token, "UserData": spec.user_data,
             "MetadataOptions": dict(METADATA), "InstanceInitiatedShutdownBehavior": "terminate",
             "TagSpecifications": tag_specifications(tags, spot=market == "spot"),
         }
         if spec.launch_template_id:
+            # The stack's template sets instance-level security groups, which EC2 refuses beside NetworkInterfaces.
             params["LaunchTemplate"] = {"LaunchTemplateId": spec.launch_template_id, "Version": "$Latest"}
-        if spec.instance_profile:
+            params["SubnetId"] = subnet
+            if spec.security_group_id:
+                params["SecurityGroupIds"] = [spec.security_group_id]
+        else:
+            nic: dict[str, Any] = {"DeviceIndex": 0, "SubnetId": subnet, "AssociatePublicIpAddress": False,
+                                   "DeleteOnTermination": True}
+            if spec.security_group_id:
+                nic["Groups"] = [spec.security_group_id]
+            params["NetworkInterfaces"] = [nic]
+        # A template names its profile by ARN, and EC2 refuses a name beside it.
+        if spec.instance_profile and not spec.launch_template_id:
             params["IamInstanceProfile"] = {"Name": spec.instance_profile}
         if market == "spot":
             params["InstanceMarketOptions"] = {"MarketType": "spot", "SpotOptions": {
@@ -328,14 +335,12 @@ class Ec2Provisioner:
             "InstanceType": instance_type, "MinCount": 1, "MaxCount": 1,
             "ClientToken": f"{dedicated_host_id}-host"[:64],
             "Placement": {"HostId": dedicated_host_id, "Tenancy": "host"},
-            "NetworkInterfaces": [{"DeviceIndex": 0, "SubnetId": subnet_id, "AssociatePublicIpAddress": False,
-                                   "DeleteOnTermination": True,
-                                   **({"Groups": [self.security_group_id]} if self.security_group_id else {})}],
+            # The Mac template sets instance-level security groups, which EC2 refuses beside NetworkInterfaces.
+            "SubnetId": subnet_id,
+            **({"SecurityGroupIds": [self.security_group_id]} if self.security_group_id else {}),
             "MetadataOptions": dict(METADATA),
             "TagSpecifications": tag_specifications({**self.ownership, "Name": name}, spot=False),
         }
-        if instance_profile:
-            params["IamInstanceProfile"] = {"Name": instance_profile}
         try:
             return self._instance(self.ec2.run_instances(**params)["Instances"][0])
         except (ClientError, BotoCoreError) as exc:

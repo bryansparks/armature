@@ -31,8 +31,10 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from sqlalchemy import Connection, Engine, and_, func, insert, or_, select, update
 
+from armature.events.env import SERVER_RUN_ID_ENV
 from armature.events.location import LOCATION_KIND_ENV, LOCATION_LABEL_ENV, this_machine
 from armature.events.redact import REDACT_ENV
+from armature.events.summary import summary_patch
 from armature.nodes.gate import (
     GATE_AUTO_APPROVE_ENV,
     GATE_DIR_ENV,
@@ -40,17 +42,21 @@ from armature.nodes.gate import (
     read_gate,
 )
 from armature.nodes.harness import (
+    ARM_RUN_ENV,
     GIT_CONFIG_ENTRIES,
     GIT_CONFIG_ENV,
     GIT_HOSTS_ENV,
     GIT_VIA_PROXY_ENV,
     MODELS_ENV,
+    OVERRIDES_ENV,
     PROJECT_REPO_ENV,
     PROXY_ENV,
     ROLES_ENV,
+    TOOLS_VIA_PROXY_ENV,
     SKILLS_ENV,
     host_only,
 )
+from armature.nodes.stub import LIVE_ENV as STUB_LIVE_ENV
 from armature.packs import PACKS_PATH_ENV
 from armature.packs.tool import URL_ENV as TOOLS_URL_ENV
 from armature.runner.process import (
@@ -58,6 +64,7 @@ from armature.runner.process import (
     ROLES_DIR,
     SKILLS_DIR,
     job_path,
+    stub_env,
     write_bundle,
 )
 from armature.server import (
@@ -70,6 +77,7 @@ from armature.server import (
     llm,
     residents,
     runners,
+    threads,
 )
 from armature.server import secrets as secret_store
 from armature.server.config import ServerConfig
@@ -81,6 +89,7 @@ from armature.server.db.schema import (
     documents,
     environment_types,
     environments,
+    eval_arms,
     jobs,
     projects,
     runs,
@@ -89,16 +98,18 @@ from armature.server.db.schema import (
     trigger_seen,
     triggers,
     versions,
+    webhook_deliveries,
     workflows,
 )
 from armature.server.ingest import load_summary
+from armature.server.insights import fixes
 from armature.spec.models import AGENT_HARNESSES, remote_capabilities
 
 log = logging.getLogger(__name__)
 
 # Only a host sets these, so a team setting or secret of the same name never reaches a bundle.
-HOST_SET_ENV = (GATE_AUTO_APPROVE_ENV, GIT_VIA_PROXY_ENV, LOCATION_KIND_ENV, LOCATION_LABEL_ENV, REDACT_ENV,
-                *GIT_CONFIG_ENV, *PROXY_ENV)
+HOST_SET_ENV = (GATE_AUTO_APPROVE_ENV, GIT_VIA_PROXY_ENV, TOOLS_VIA_PROXY_ENV, LOCATION_KIND_ENV, LOCATION_LABEL_ENV,
+                REDACT_ENV, OVERRIDES_ENV, ARM_RUN_ENV, STUB_LIVE_ENV, *GIT_CONFIG_ENV, *PROXY_ENV)
 
 INTERVAL_S = 2.0
 LEASE = timedelta(minutes=2)
@@ -112,11 +123,16 @@ CLAIM_SCAN = 100
 JOB_KIND = "workflow"
 ENV_PREFIX = "env."
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# A replay never gets these, so a session it starts can't reach GitHub or Jira as anyone.
+CREDENTIAL_ENV = re.compile(r"^(GH|GITHUB|JIRA|ATLASSIAN|CONFLUENCE)_")
 # What Worker.id puts in jobs.claimed_by: host:pid:hex. Runners claim as runner:<id> and environments as env:<id>.
 EMBEDDED_CLAIM = re.compile(r"^[^:]{1,150}:\d+:[0-9a-f]{8}$")
 TRIGGER_KIND = "webhook"
 # What a run started by a poll or schedule trigger says started it.
 POLL_RUN_KINDS = {"jira_poll": "jira", "linear_poll": "linear", "schedule": "schedule"}
+# A job another run's workflow.handoff step queued keys itself by that run and step, which its run records.
+HANDOFF_KIND = "handoff"
+HANDOFF_KEY = "handoff:"
 SUPERSEDED = "superseded by a newer delivery"
 HELD = ("provisioning", "claimed", "running")
 # A provisioning job's lease is its environment's boot timeout, which the environment reaper enforces.
@@ -135,6 +151,11 @@ CALLS_BUNDLE_VERSION = 2
 # Required by a job whose agent steps name a role. A runner has it when it reads roles/ (bundle_version 4).
 ROLES_CAPABILITY = "roles:v4"
 ROLES_BUNDLE_VERSION = 4
+# Required by a replay, which serves recorded outputs. A runner has it when it reads stubs.json (bundle_version 5).
+STUBS_CAPABILITY = "stubs:v5"
+STUBS_BUNDLE_VERSION = 5
+# Required by a comparison run, so it runs only where a runner or environment type offers it, away from the review.
+EVAL_ARM = "eval-arm"
 # A runner that reads bundles of this version pauses runs at a gate and resumes them from a checkpoint.
 GATES_BUNDLE_VERSION = 3
 THREAD_ENV = "ARMATURE_THREAD"
@@ -200,7 +221,8 @@ def queue_job(conn: Connection, *, team_id: str, project_id: str | None, workflo
               key: str | None = None, not_before: datetime | None = None, supersede: bool = False,
               cancel_running: bool = False, sticky: Iterable[str] = (), rerun_of: str | None = None,
               requested_by: str | None = None, kind: str = "workflow", resident_id: str | None = None,
-              workflow_version: int | None = None) -> str:
+              workflow_version: int | None = None, arm_id: str | None = None,
+              pinned: dict[str, Any] | None = None) -> str:
     """Queue a workflow job at the workflow's current version, with its callees pinned. Returns the job id.
 
     ``resume`` is a gate id and the job that paused there: the new job continues that job's run, at the version,
@@ -210,12 +232,19 @@ def queue_job(conn: Connection, *, team_id: str, project_id: str | None, workflo
     any existing caller queues. ``workflow_version`` pins the job to a version other than the
     workflow's current one, as a resident pinned at its creation version needs.
 
+    ``arm_id`` makes the job that comparison run: it requires EVAL_ARM and its run is in arm mode.
+
+    ``pinned`` gives the version, callee pins, requires, and dry flag already worked out, so a caller queuing many
+    jobs of one workflow version parses its bodies once.
+
     Jobs of the workflow with the same ``key`` run one at a time. With ``supersede`` the new job replaces the key's
     queued ones and keeps any ``sticky`` input one of them set. With ``cancel_running`` it also asks the key's
     running job to stop. A job with ``not_before`` waits until then to be claimed. The run a job with ``rerun_of``
     opens links back to that run, with its trigger, and names ``requested_by`` as who triggered it.
     """
-    if resume is not None:
+    if pinned is not None:
+        pinned = {k: pinned[k] for k in ("workflow_version", "call_pins", "requires", "dry_run")}
+    elif resume is not None:
         gate_id, paused = resume
         pinned = {"workflow_version": paused.workflow_version, "call_pins": paused.call_pins,
                   "requires": paused.requires, "run_id": paused.run_id, "resume_of_gate": gate_id,
@@ -227,8 +256,10 @@ def queue_job(conn: Connection, *, team_id: str, project_id: str | None, workflo
             row.current_version if row is not None else None)
         body = None if version is None else defs.body_of(conn, defs.WORKFLOW, workflow_id, version)
         pins, callees = calls.pin(conn, row.scope, body, row.name) if row is not None else ({}, [])
-        pinned = {"workflow_version": version, "call_pins": pins,
-                  "requires": requirements_with_calls(body, callees), "dry_run": dry_run}
+        requires = requirements_with_calls(body, callees)
+        if arm_id is not None:
+            requires = sorted({*(requires or ()), EVAL_ARM})
+        pinned = {"workflow_version": version, "call_pins": pins, "requires": requires, "dry_run": dry_run}
     job_id = new_id()
     same = (jobs.c.concurrency_key == key, jobs.c.workflow_id == workflow_id)
     older = conn.execute(select(jobs.c.id, jobs.c.inputs).where(*same, jobs.c.status == "queued")
@@ -242,7 +273,7 @@ def queue_job(conn: Connection, *, team_id: str, project_id: str | None, workflo
                                      inputs=inputs, status="queued", attempts=0, trigger_id=trigger_id,
                                      delivery_id=delivery_id, thread=thread, created_at=now, concurrency_key=key,
                                      not_before=not_before, rerun_of=rerun_of, requested_by=requested_by,
-                                     kind=kind, resident_id=resident_id,
+                                     kind=kind, resident_id=resident_id, arm_id=arm_id,
                                      **pinned))
     if older:
         conn.execute(update(jobs).where(jobs.c.id.in_([row.id for row in older]), jobs.c.status == "queued")
@@ -408,22 +439,27 @@ class Bundle:
     checkpoint: dict[str, Any] | None = None
     # Handed to the engine on a pipe by whatever starts the run, never put in its environment.
     engine_key: str | None = None
+    # A replay's recorded outputs by step key. None for every other run.
+    stubs: dict[str, Any] | None = None
 
     def env(self) -> dict[str, str]:
         """What the run's environment adds to the host's: settings, then secrets, then the event channel."""
-        env = {**self.settings, **self.secrets, "ARMATURE_EVENTS": self.events, "ARMATURE_EVENTS_TOKEN": self.token}
+        env = {**self.settings, **self.secrets, "ARMATURE_EVENTS": self.events, "ARMATURE_EVENTS_TOKEN": self.token,
+               SERVER_RUN_ID_ENV: self.run_id}
         if self.thread:
             env[THREAD_ENV] = self.thread
         return env
 
     def payload(self) -> dict[str, Any]:
-        return {"bundle_version": BUNDLE_VERSION, "job_id": self.job_id, "run_id": self.run_id,
+        # Only a replay's bundle says version 5, so a runner that predates it still reads every other job.
+        version = BUNDLE_VERSION if self.stubs is not None else ROLES_BUNDLE_VERSION
+        return {"bundle_version": version, "job_id": self.job_id, "run_id": self.run_id,
                 "run_token": self.token, "events_url": self.events,
                 "workflow": {"id": self.workflow_id, "name": self.workflow_name, "version": self.workflow_version,
                              "body": self.workflow},
                 "inputs": self.inputs, "args": self.args, "settings": self.settings, "secrets": self.secrets,
                 "calls": self.calls, "skills": self.skills, "roles": self.roles, "thread": self.thread, "checkpoint": self.checkpoint,
-                "engine_key": self.engine_key}
+                "engine_key": self.engine_key, **({"stubs": self.stubs} if self.stubs is not None else {})}
 
 
 def bundle_calls(conn: Connection, job: Any, workflow: Any, body: str) -> dict[str, str]:
@@ -497,15 +533,22 @@ def _without_front_matter(body: str) -> str:
     return body[match.end():].lstrip("\n") if match else body
 
 
-def _provider_env(row: Any, credential: str | None) -> dict[str, str]:
+def _provider_env(row: Any, credential: str | None, model: str) -> dict[str, str]:
+    config = row.config or {}
     if row.kind == "claude-subscription" and credential:
         return {"CLAUDE_CODE_OAUTH_TOKEN": credential}
+    if row.kind == "anthropic" and credential and config.get("api_base"):
+        # The gateway serves only the models its aliases name, so Claude Code's own model choices are this one too.
+        key = "ANTHROPIC_AUTH_TOKEN" if config.get("auth") == "bearer" else "ANTHROPIC_API_KEY"
+        return {"ANTHROPIC_BASE_URL": config["api_base"], key: credential, "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": model, "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+                "ANTHROPIC_SMALL_FAST_MODEL": model, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
     if row.kind == "anthropic" and credential:
         return {"ANTHROPIC_API_KEY": credential}
     if row.kind == "bedrock":
         if credential:
             return llm.bedrock_env(row, credential)
-        region = (row.config or {}).get("region")
+        region = config.get("region")
         return {"CLAUDE_CODE_USE_BEDROCK": "1", **({"AWS_REGION": region} if region else {})}
     if row.kind == "openai-compatible" and credential:
         return {"OPENAI_API_KEY": credential}
@@ -525,8 +568,34 @@ def agent_models(conn: Connection, keyring: Keyring, team_id: str, project_id: s
             raise JobError(f"The credential secret of the provider for {alias} is not set.")
         if not instance and defs.credential_team(row) is None and (row.config or {}).get("credential_secret"):
             raise JobError(f"The provider for {alias} uses a secret for all teams, and a team runner can't receive one.")
-        models[alias] = {"model": model, "env": _provider_env(row, defs.provider_credential(conn, keyring, row))}
+        if row.kind == "anthropic" and (row.config or {}).get("api_base") and not llm.saved_by_admin(conn, row):
+            raise JobError(f"The provider for {alias} has an api_base, which works only when an admin saved it.")
+        models[alias] = {"model": model, "provider": row.kind, "alias": alias,
+                         "env": _provider_env(row, defs.provider_credential(conn, keyring, row), model)}
+        prices = ((row.config or {}).get("prices") or {}).get(alias)
+        if prices:
+            models[alias]["prices"] = prices
     return {MODELS_ENV: json.dumps(models)} if models else {}
+
+
+def _arm_overrides(conn: Connection, job: Any) -> dict[str, dict[str, str]]:
+    """The model and effort a comparison run sets for each stage it changes, from its arm's row."""
+    if job.arm_id is None:
+        return {}
+    found = conn.execute(select(eval_arms.c.overrides).where(eval_arms.c.id == job.arm_id)).scalar()
+    return found if isinstance(found, dict) else {}
+
+
+def _replay_stubs(conn: Connection, job: Any) -> dict[str, Any] | None:
+    """A replay's recorded outputs, from the run it repeats. None for any other job."""
+    if job.arm_id is None:
+        return None
+    # Imported here, since the replay queuer queues its jobs through this module.
+    from armature.server.insights import replay
+    try:
+        return replay.stubs_for(conn, job.arm_id)
+    except replay.ReplayError as exc:
+        raise JobError(exc.message) from exc
 
 
 def _trigger_ref(conn: Connection, job: Any, trigger: Any) -> tuple[str, dict[str, Any]]:
@@ -544,6 +613,36 @@ def _trigger_ref(conn: Connection, job: Any, trigger: Any) -> tuple[str, dict[st
                                                         ("trigger_id", job.trigger_id)) if value is not None}
 
 
+def handoff_key(run_id: str, step: str) -> str:
+    return f"{HANDOFF_KEY}{run_id}:{step}"
+
+
+def _handoff_ref(job: Any) -> tuple[str, dict[str, Any]] | None:
+    """A handed-off job starts as the run and step that queued it. A trigger's or an arm's job never does."""
+    if job.trigger_id or job.delivery_id or job.arm_id or not (job.concurrency_key or "").startswith(HANDOFF_KEY):
+        return None
+    run_id, _, step = job.concurrency_key[len(HANDOFF_KEY):].partition(":")
+    return HANDOFF_KIND, {"run_id": run_id, "step": step}
+
+
+def _pull_subject(key: str | None) -> str | None:
+    """A job keyed by a pull request, such as ``owner/repo#12``, names it as the run's subject, which links it."""
+    return key if key and threads.PULL_SUBJECT.fullmatch(key) else None
+
+
+def _pull_title(conn: Connection, job: Any) -> dict[str, Any] | None:
+    """A pull request job's delivery names its title, which the run starts with until a step reports one."""
+    if _pull_subject(job.concurrency_key) is None or job.delivery_id is None:
+        return None
+    payload = conn.execute(select(webhook_deliveries.c.payload)
+                           .where(webhook_deliveries.c.id == job.delivery_id)).scalar()
+    try:
+        title = json.loads(payload or "")["pull_request"]["title"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    return summary_patch({"title": title}) or None
+
+
 def _rerun_ref(conn: Connection, job: Any) -> tuple[str, dict[str, Any]] | None:
     """A rerun starts as the run it reruns did, since the trigger's seen keys still point at that run's job."""
     if job.rerun_of is None:
@@ -551,7 +650,7 @@ def _rerun_ref(conn: Connection, job: Any) -> tuple[str, dict[str, Any]] | None:
     row = conn.execute(select(runs.c.trigger_kind, runs.c.trigger_ref).where(runs.c.id == job.rerun_of)).first()
     if row is None or row.trigger_kind is None or not isinstance(row.trigger_ref, dict):
         return None
-    return row.trigger_kind, {k: v for k, v in row.trigger_ref.items() if k != "dry_run"}
+    return row.trigger_kind, {k: v for k, v in row.trigger_ref.items() if k not in ("dry_run", "arm_id")}
 
 
 def build_bundle(conn: Connection, keyring: Keyring, job: Any, *, now: datetime, lease: timedelta,
@@ -597,9 +696,16 @@ def build_bundle(conn: Connection, keyring: Keyring, job: Any, *, now: datetime,
     for name in [n for n in secret_values if n in (MODELS_ENV, GIT_HOSTS_ENV, PROJECT_REPO_ENV, *HOST_SET_ENV)
                  or n.startswith(GIT_CONFIG_ENTRIES)]:
         secret_values.pop(name)
+    overrides = _arm_overrides(conn, job)
+    stubs = _replay_stubs(conn, job)
     secret_values.update(agent_models(conn, keyring, job.team_id, job.project_id,
-                                      [a["model"] for a in steps if isinstance(a.get("model"), str)],
+                                      [a["model"] for a in steps if isinstance(a.get("model"), str)]
+                                      + [o["alias"] for o in overrides.values() if o.get("alias")],
                                       instance=instance_secrets))
+    if overrides:
+        secret_values[OVERRIDES_ENV] = json.dumps(overrides)
+    if job.arm_id is not None:
+        secret_values[ARM_RUN_ENV] = "1"
     if steps:
         secret_values[GIT_HOSTS_ENV] = ",".join(git_hosts(conn, job.team_id, job.project_id))
         repo = None if job.project_id is None else conn.execute(
@@ -609,6 +715,9 @@ def build_bundle(conn: Connection, keyring: Keyring, job: Any, *, now: datetime,
     run_settings = {k: v for k, v in team_env(conn, job.team_id, job.project_id).items()
                     if k not in (MODELS_ENV, GIT_HOSTS_ENV, PROJECT_REPO_ENV, THREAD_ENV, *HOST_SET_ENV)
                     and not k.startswith(GIT_CONFIG_ENTRIES)}
+    if stubs is not None:
+        secret_values = {k: v for k, v in secret_values.items() if not CREDENTIAL_ENV.match(k)}
+        run_settings = {k: v for k, v in run_settings.items() if not CREDENTIAL_ENV.match(k)}
     checkpoint = {} if gated(body) else None
     if job.resume_of_gate is not None:
         checkpoint = gates.resume_checkpoint(conn, job)
@@ -619,16 +728,26 @@ def build_bundle(conn: Connection, keyring: Keyring, job: Any, *, now: datetime,
         if run_id is None:
             raise JobError("The run this job resumes is no longer waiting at a gate.")
     else:
-        trigger_kind, trigger_ref = _rerun_ref(conn, job) or _trigger_ref(conn, job, trigger)
+        trigger_kind, trigger_ref = _rerun_ref(conn, job) or _handoff_ref(job) or _trigger_ref(conn, job, trigger)
+        actor = conn.execute(select(runs.c.actor).where(runs.c.id == trigger_ref.get("run_id"),
+                                                        runs.c.team_id == job.team_id)).scalar() \
+            if trigger_kind == HANDOFF_KIND else None
         if job.dry_run:
             trigger_ref["dry_run"] = True
+        if job.arm_id is not None:
+            trigger_ref["arm_id"] = job.arm_id
         run_row, token = runners.open_run(conn, keyring, team_id=job.team_id, project_id=job.project_id,
                                           workflow_id=workflow.id, workflow_name=workflow.name, now=now,
-                                          workflow_version=job.workflow_version, triggered_by=job.requested_by, actor=None,
+                                          workflow_version=job.workflow_version, triggered_by=job.requested_by, actor=actor,
                                           trigger_kind=trigger_kind, trigger_ref=trigger_ref,
                                           runner_key_id=runner_key_id, thread=job.thread, location=location,
-                                          rerun_of=job.rerun_of)
+                                          rerun_of=job.rerun_of, subject=_pull_subject(job.concurrency_key),
+                                          summary=_pull_title(conn, job))
         run_id = run_row["id"]
+        if job.arm_id is not None:
+            conn.execute(update(eval_arms).where(eval_arms.c.id == job.arm_id).values(arm_run_id=run_id,
+                                                                                     status="running"))
+        fixes.bind_run(conn, job, run_id, now)
     conn.execute(update(jobs).where(jobs.c.id == job.id).values(
         run_id=run_id, status="running", heartbeat_at=now, lease_expires_at=now + lease))
     return Bundle(job_id=job.id, run_id=run_id, token=token, events=events, workflow_id=workflow.id,
@@ -636,7 +755,7 @@ def build_bundle(conn: Connection, keyring: Keyring, job: Any, *, now: datetime,
                   workflow=dryrun.stored_body(body), inputs=dict(job.inputs or {}), args=args,
                   settings=run_settings, secrets=secret_values, calls=call_files,
                   summary=load_summary(conn, run_id), skills=skills, roles=roles, thread=job.thread, checkpoint=checkpoint,
-                  engine_key=runners.engine_env(keyring, run_id))
+                  engine_key=runners.engine_env(keyring, run_id), stubs=stubs)
 
 
 class Worker:
@@ -738,7 +857,8 @@ class Worker:
             capabilities = _instance_setting(conn, CAPABILITIES_KEY)
             capabilities = [c for c in capabilities if c not in AGENT_HARNESSES] \
                 if isinstance(capabilities, list) else []
-            found = claimable(conn, capabilities=[*capabilities, CALLS_CAPABILITY, ROLES_CAPABILITY], now=now)
+            found = claimable(conn, capabilities=[*capabilities, CALLS_CAPABILITY, ROLES_CAPABILITY, STUBS_CAPABILITY],
+                              now=now)
         return next((job_id for job_id in found if self.try_claim(job_id, now)), None)
 
     def try_claim(self, job_id: str, now: datetime) -> bool:
@@ -916,7 +1036,8 @@ class Worker:
             raise JobError("armature executable not found")
         bundle = build_bundle(conn, self.keyring, job, now=self._clock(), lease=self.lease,
                               events=dryrun.events_endpoint(self.hub, self.cfg), location=this_machine())
-        write_bundle(workdir, bundle.workflow, bundle.calls, bundle.skills, bundle.checkpoint, bundle.roles)
+        write_bundle(workdir, bundle.workflow, bundle.calls, bundle.skills, bundle.checkpoint, bundle.roles,
+                     bundle.stubs)
         launch = dryrun.Launch(bundle.run_id, bundle.token, workdir, bundle.summary, bundle.engine_key)
         # The host's PATH, HOME, and packs path go last, so no setting or secret replaces them.
         env = {**{k: v for k, v in bundle.env().items() if not host_only(k)},
@@ -929,4 +1050,6 @@ class Worker:
             env[ROLES_ENV] = str(workdir / ROLES_DIR)
         if bundle.checkpoint is not None:
             env[GATE_DIR_ENV] = str(workdir)
+        if bundle.stubs is not None:
+            env.update(stub_env(workdir))
         return launch, bundle.args, env

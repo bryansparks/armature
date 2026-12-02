@@ -23,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from armature.events.env import SERVER_RUN_ID_ENV
 from armature.events.location import this_machine
 from armature.nodes.gate import (
     GATE_AUTO_APPROVE_ENV,
@@ -54,6 +55,7 @@ from armature.runner.process import (
     share,
     stop,
     stop_sessions,
+    stub_env,
     tail,
     unshare,
     write_bundle,
@@ -293,7 +295,8 @@ class Runner:
     def env(self, bundle: dict[str, Any]) -> dict[str, str]:
         # The host's PATH, HOME, and packs path go last, so no setting or secret replaces them.
         env = {**bundle["settings"], **bundle["secrets"], "ARMATURE_EVENTS": bundle["events_url"],
-               "ARMATURE_EVENTS_TOKEN": bundle["run_token"], "PATH": job_path(self.binary),
+               "ARMATURE_EVENTS_TOKEN": bundle["run_token"], SERVER_RUN_ID_ENV: bundle.get("run_id") or "",
+               "PATH": job_path(self.binary),
                "HOME": os.environ.get("HOME") or str(Path.home())}
         if bundle.get("thread"):
             env["ARMATURE_THREAD"] = bundle["thread"]
@@ -312,7 +315,7 @@ class Runner:
             try:
                 check_bundle_version(bundle.get("bundle_version"))
                 write_bundle(workdir, bundle["workflow"]["body"], bundle.get("calls") or {}, bundle.get("skills"),
-                             bundle.get("checkpoint"), bundle.get("roles"))
+                             bundle.get("checkpoint"), bundle.get("roles"), bundle.get("stubs"))
                 env = self.env(bundle)
                 if self.job_user:
                     run_dir = share(workdir, job_id, self.job_user)
@@ -324,6 +327,8 @@ class Runner:
                     env[SKILLS_ENV] = str((run_dir or workdir) / SKILLS_DIR)
                 if bundle.get("roles"):
                     env[ROLES_ENV] = str((run_dir or workdir) / ROLES_DIR)
+                if bundle.get("stubs") is not None:
+                    env.update(stub_env(run_dir or workdir))
                 if self.agent_user:
                     agent_dir = Path(tempfile.gettempdir()) / f"{AGENT_PREFIX}{job_id}"
                     env.update({AGENT_USER_ENV: self.agent_user, AGENT_DIR_ENV: str(agent_dir)})
